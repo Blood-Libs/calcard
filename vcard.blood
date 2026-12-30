@@ -1,0 +1,1422 @@
+/// Complete RFC 2426 (vCard 3.0) & RFC 6350 (vCard 4.0) model, parser, fluent builder, and
+/// 75-octet UTF-8 folding serializer.
+namespace calcard
+
+/// vCard specification version (`3.0`, `4.0`, or custom).
+@derive(Eq, Show)
+pub enum VCardVersion {
+    V3_0,
+    V4_0,
+    Other(str),
+}
+
+/// Parse a vCard `VERSION` value from bytes.
+pub fn VCardVersion.parse_bytes(bytes: [u8]) -> VCardVersion {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "4.0") { return .V4_0 }
+    if eq_ascii_ci_str(s, "3.0") { return .V3_0 }
+    .Other(bytes_to_str_lossy(s))
+}
+
+/// Canonical `VERSION` string (`"3.0"` or `"4.0"`).
+pub fn VCardVersion.to_vcf(v: VCardVersion) -> str {
+    match v {
+        .V3_0 => "3.0",
+        .V4_0 => "4.0",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// Return `true` iff `v` is vCard 3.0 (or legacy `< 4.0`).
+pub fn VCardVersion.is_v3(v: VCardVersion) -> bool {
+    match v {
+        .V3_0 => true,
+        .V4_0 => false,
+        .Other(s) => s == "2.1" || s == "3.0",
+    }
+}
+
+/// RFC 6350 `KIND` property value.
+@derive(Eq, Show)
+pub enum VCardKind {
+    Individual,
+    Group,
+    Org,
+    Location,
+    Other(str),
+}
+
+/// Parse a vCard `KIND` value case-insensitively from bytes.
+pub fn VCardKind.parse_bytes(bytes: [u8]) -> VCardKind {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "INDIVIDUAL") { return .Individual }
+    if eq_ascii_ci_str(s, "GROUP") { return .Group }
+    if eq_ascii_ci_str(s, "ORG") { return .Org }
+    if eq_ascii_ci_str(s, "LOCATION") { return .Location }
+    .Other(bytes_to_str_lossy(s))
+}
+
+/// Canonical lowercase RFC 6350 `KIND` keyword.
+pub fn VCardKind.to_vcf(k: VCardKind) -> str {
+    match k {
+        .Individual => "individual",
+        .Group => "group",
+        .Org => "org",
+        .Location => "location",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 6350 `GENDER` biological/administrative sex code (`M`, `F`, `O`, `N`, `U`).
+@derive(Copy, Eq, Show)
+pub enum VCardSex {
+    Male,
+    Female,
+    Other,
+    NoneOrNotApplicable,
+    Unknown,
+}
+
+/// Parse a single-letter RFC 6350 sex code from bytes.
+pub fn VCardSex.parse_bytes(bytes: [u8]) -> Option<VCardSex> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if s.len() != 1u64 { return .None }
+    let c: u8 = ASCII_UPPER[s[0u64].to_u64()]
+    if c == 77u8 { return .Some(.Male) }
+    if c == 70u8 { return .Some(.Female) }
+    if c == 79u8 { return .Some(.Other) }
+    if c == 78u8 { return .Some(.NoneOrNotApplicable) }
+    if c == 85u8 { return .Some(.Unknown) }
+    .None
+}
+
+/// Canonical RFC 6350 sex code (`"M"`, `"F"`, `"O"`, `"N"`, `"U"`).
+pub fn VCardSex.to_vcf(s: VCardSex) -> str {
+    match s {
+        .Male => "M",
+        .Female => "F",
+        .Other => "O",
+        .NoneOrNotApplicable => "N",
+        .Unknown => "U",
+    }
+}
+
+/// RFC 6350 `GENDER` structured property (`[sex][;identity]`).
+@derive(Eq, Show)
+pub struct VCardGender {
+    pub sex: Option<VCardSex> = .None,
+    pub identity: Option<str> = .None,
+}
+
+/// Construct a `VCardGender`.
+pub fn VCardGender.new(sex: Option<VCardSex>, identity: Option<str>) -> VCardGender {
+    let id: Option<str> = match identity {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    VCardGender { sex, identity: id }
+}
+
+/// Standard vCard 3.0 & 4.0 property parameters (`TYPE`, `PREF`, `MEDIATYPE`, `ALTID`, `PID`,
+/// `LANGUAGE`, `LABEL`, `VALUE`, `SORT-AS`, `GEO`, `TZ`, `CALSCALE`, plus custom parameters).
+@derive(Eq, Show)
+pub struct PropertyMeta {
+    pub types: Vec<str> = [],
+    pub pref: Option<u8> = .None,
+    pub mediatype: Option<str> = .None,
+    pub altid: Option<str> = .None,
+    pub pid: Vec<str> = [],
+    pub language: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub value_type: Option<str> = .None,
+    pub sort_as: Vec<str> = [],
+    pub geo: Option<str> = .None,
+    pub tz: Option<str> = .None,
+    pub calscale: Option<str> = .None,
+    pub params: Vec<Parameter> = [],
+}
+
+/// Construct an empty `PropertyMeta`.
+pub fn PropertyMeta.empty() -> PropertyMeta {
+    PropertyMeta {}
+}
+
+/// Return `true` iff `meta.types` contains `target` (case-insensitive ASCII).
+pub fn PropertyMeta.has_type(meta: PropertyMeta, target: str) -> bool {
+    for t in meta.types {
+        if str_eq_ascii_ci(t, target) { return true }
+    }
+    false
+}
+
+/// Extract typed `PropertyMeta` plus optional vCard 3.0 `ENCODING` from raw parameters.
+priv fn extract_vcard_meta(move params: Vec<Parameter>) -> (PropertyMeta, Option<str>) {
+    let meta: PropertyMeta = PropertyMeta.empty()
+    let encoding: Option<str> = .None
+    for p in move params {
+        let nb: [u8] = p.name
+        if eq_ascii_ci_str(nb, "TYPE") {
+            for raw_v in p.values {
+                // Split quoted comma-lists such as TYPE="work,voice" per RFC 6350 §5.6.
+                let vb: [u8] = raw_v
+                let pos: u64 = 0u64
+                while pos < vb.len() {
+                    let end: u64 = pos
+                    while end < vb.len() && vb[end] != 44u8 { end += 1u64 }
+                    let seg: [u8] = trim_ascii_bytes(vb[pos..end])
+                    if seg.len() > 0u64 {
+                        if eq_ascii_ci_str(seg, "PREF") && meta.pref.is_none() {
+                            meta.pref = .Some(1u8)
+                        } else {
+                            meta.types.push(ascii_lower_bytes(seg))
+                        }
+                    }
+                    pos = if end < vb.len() { end + 1u64 } else { vb.len() }
+                }
+            }
+        } else if eq_ascii_ci_str(nb, "PREF") && p.values.len() > 0u64 {
+            let vb: [u8] = p.values[0u64]
+            if parse_u64_bytes(vb) is .Some(n) && n >= 1u64 && n <= 100u64 {
+                meta.pref = .Some(n.to_u8())
+            }
+        } else if eq_ascii_ci_str(nb, "MEDIATYPE") && p.values.len() > 0u64 {
+            meta.mediatype = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "ALTID") && p.values.len() > 0u64 {
+            meta.altid = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "PID") {
+            for v in move p.values { meta.pid.push(v) }
+        } else if eq_ascii_ci_str(nb, "LANGUAGE") && p.values.len() > 0u64 {
+            meta.language = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "LABEL") && p.values.len() > 0u64 {
+            meta.label = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "VALUE") && p.values.len() > 0u64 {
+            meta.value_type = .Some(ascii_lower_str(p.values[0u64]))
+        } else if eq_ascii_ci_str(nb, "SORT-AS") {
+            for v in move p.values { meta.sort_as.push(v) }
+        } else if eq_ascii_ci_str(nb, "GEO") && p.values.len() > 0u64 {
+            meta.geo = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "TZ") && p.values.len() > 0u64 {
+            meta.tz = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "CALSCALE") && p.values.len() > 0u64 {
+            meta.calscale = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "ENCODING") && p.values.len() > 0u64 {
+            encoding = .Some(ascii_lower_str(p.values[0u64]))
+        } else {
+            meta.params.push(p)
+        }
+    }
+    (meta, encoding)
+}
+
+/// A single text/URI vCard property value with optional group and typed metadata.
+@derive(Eq, Show)
+pub struct TypedText {
+    pub value: str,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct a `TypedText` with `value`.
+pub fn TypedText.new(value: str) -> TypedText {
+    TypedText { value: value.clone() }
+}
+
+/// Attach a group prefix (e.g. `"item1"`) to `t`.
+pub fn TypedText.with_group(move t: TypedText, group: str) -> TypedText {
+    let out: TypedText = move t
+    out.group = .Some(group.clone())
+    out
+}
+
+/// Append a `TYPE` tag (e.g. `"work"`, `"home"`, `"cell"`) to `t`.
+pub fn TypedText.with_type(move t: TypedText, typ: str) -> TypedText {
+    let out: TypedText = move t
+    out.meta.types.push(ascii_lower_str(typ))
+    out
+}
+
+/// Set `PREF` rank (`1..=100`) on `t`.
+pub fn TypedText.with_pref(move t: TypedText, pref: u8) -> TypedText {
+    let out: TypedText = move t
+    out.meta.pref = .Some(pref)
+    out
+}
+
+/// Set `MEDIATYPE` on `t`.
+pub fn TypedText.with_mediatype(move t: TypedText, mt: str) -> TypedText {
+    let out: TypedText = move t
+    out.meta.mediatype = .Some(mt.clone())
+    out
+}
+
+/// Set `ALTID` on `t`.
+pub fn TypedText.with_altid(move t: TypedText, altid: str) -> TypedText {
+    let out: TypedText = move t
+    out.meta.altid = .Some(altid.clone())
+    out
+}
+
+/// Append a `PID` value on `t`.
+pub fn TypedText.with_pid(move t: TypedText, pid: str) -> TypedText {
+    let out: TypedText = move t
+    out.meta.pid.push(pid.clone())
+    out
+}
+
+/// Set `VALUE` parameter override (e.g. `"uri"`, `"text"`, `"utc-offset"`) on `t`.
+pub fn TypedText.with_value_type(move t: TypedText, vt: str) -> TypedText {
+    let out: TypedText = move t
+    out.meta.value_type = .Some(ascii_lower_str(vt))
+    out
+}
+
+/// A comma-separated list property (`NICKNAME`, `CATEGORIES`) with group and metadata.
+@derive(Eq, Show)
+pub struct TypedList {
+    pub values: Vec<str>,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct a `TypedList` from a `Vec<str>`.
+pub fn TypedList.new(move values: Vec<str>) -> TypedList {
+    TypedList { values }
+}
+
+/// Value of a media/binary vCard property (`PHOTO`, `KEY`).
+@derive(Eq, Show)
+pub enum MediaValue {
+    Uri(str),
+    Binary { pub data: Binary, pub media_type: Option<str> = .None },
+}
+
+/// A `PHOTO` or `KEY` property entry with optional group and metadata.
+@derive(Eq, Show)
+pub struct TypedMedia {
+    pub value: MediaValue,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct a URI-backed `TypedMedia`.
+pub fn TypedMedia.uri(uri: str) -> TypedMedia {
+    TypedMedia { value: .Uri(uri.clone()) }
+}
+
+/// Construct a binary-backed `TypedMedia`.
+pub fn TypedMedia.binary(move data: Binary, media_type: Option<str>) -> TypedMedia {
+    let mt: Option<str> = match media_type {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    TypedMedia { value: .Binary { data, media_type: mt } }
+}
+
+/// Set `TYPE` on `m`.
+pub fn TypedMedia.with_type(move m: TypedMedia, typ: str) -> TypedMedia {
+    let out: TypedMedia = move m
+    out.meta.types.push(ascii_lower_str(typ))
+    out
+}
+
+/// Set `MEDIATYPE` on `m`.
+pub fn TypedMedia.with_mediatype(move m: TypedMedia, mt: str) -> TypedMedia {
+    let out: TypedMedia = move m
+    out.meta.mediatype = .Some(mt.clone())
+    out
+}
+
+/// An `ORG` property entry (`org-name;unit1;unit2...`).
+@derive(Eq, Show)
+pub struct OrgEntry {
+    pub units: Vec<str>,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct an `OrgEntry` from a list of organizational units.
+pub fn OrgEntry.new(move units: Vec<str>) -> OrgEntry {
+    OrgEntry { units }
+}
+
+/// A `GEO` property entry with optional group and metadata.
+@derive(Eq, Show)
+pub struct GeoEntry {
+    pub geo: Geo,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Value of a vCard date property (`BDAY`, `ANNIVERSARY`, `REV`): either parsed `PartialDateTime`
+/// or free-form `VALUE=text`.
+@derive(Eq, Show)
+pub enum VCardDateValue {
+    DateTime(PartialDateTime),
+    Text(str),
+}
+
+/// A vCard date property entry (`BDAY`, `ANNIVERSARY`, `REV`) with group and metadata.
+@derive(Eq, Show)
+pub struct VCardDateEntry {
+    pub value: VCardDateValue,
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct a `VCardDateEntry` from a `PartialDateTime`.
+pub fn VCardDateEntry.from_partial(dt: PartialDateTime) -> VCardDateEntry {
+    VCardDateEntry { value: .DateTime(dt) }
+}
+
+/// Construct a text `VCardDateEntry` (`VALUE=text`).
+pub fn VCardDateEntry.text(text: str) -> VCardDateEntry {
+    let meta: PropertyMeta = PropertyMeta { value_type: .Some("text") }
+    VCardDateEntry { value: .Text(text.clone()), meta }
+}
+
+/// RFC 6350 / RFC 2426 `N` structured name (`family;given;additional;prefixes;suffixes`).
+@derive(Eq, Show)
+pub struct StructuredName {
+    pub family: Vec<str> = [],
+    pub given: Vec<str> = [],
+    pub additional: Vec<str> = [],
+    pub prefixes: Vec<str> = [],
+    pub suffixes: Vec<str> = [],
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Construct a simple `StructuredName` with a single family name and given name.
+pub fn StructuredName.simple(family: str, given: str) -> StructuredName {
+    let fam: Vec<str> = []
+    if !family.is_empty() { fam.push(family.clone()) }
+    let giv: Vec<str> = []
+    if !given.is_empty() { giv.push(given.clone()) }
+    StructuredName { family: fam, given: giv }
+}
+
+/// Append an additional/middle name to `n` (ignoring empty strings).
+pub fn StructuredName.with_additional(move n: StructuredName, name: str) -> StructuredName {
+    let out: StructuredName = move n
+    if !name.is_empty() { out.additional.push(name.clone()) }
+    out
+}
+
+/// Append an honorific prefix (e.g. `"Dr."`) to `n` (ignoring empty strings).
+pub fn StructuredName.with_prefix(move n: StructuredName, prefix: str) -> StructuredName {
+    let out: StructuredName = move n
+    if !prefix.is_empty() { out.prefixes.push(prefix.clone()) }
+    out
+}
+
+/// Append an honorific suffix (e.g. `"Jr."`, `"M.Sc."`) to `n` (ignoring empty strings).
+pub fn StructuredName.with_suffix(move n: StructuredName, suffix: str) -> StructuredName {
+    let out: StructuredName = move n
+    if !suffix.is_empty() { out.suffixes.push(suffix.clone()) }
+    out
+}
+
+/// RFC 6350 / RFC 2426 `ADR` 7-part structured postal address
+/// (`po_box;extended;street;locality;region;postal_code;country`).
+@derive(Eq, Show)
+pub struct StructuredAddress {
+    pub po_box: Vec<str> = [],
+    pub extended: Vec<str> = [],
+    pub street: Vec<str> = [],
+    pub locality: Vec<str> = [],
+    pub r#region: Vec<str> = [],
+    pub postal_code: Vec<str> = [],
+    pub country: Vec<str> = [],
+    pub group: Option<str> = .None,
+    pub meta: PropertyMeta = PropertyMeta {},
+}
+
+/// Create an empty `StructuredAddress`.
+pub fn StructuredAddress.new() -> StructuredAddress {
+    StructuredAddress {}
+}
+
+/// Append a P.O. box component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_po_box(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.po_box.push(v.clone()) }
+    a
+}
+
+/// Append an extended address (apt/suite) component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_extended(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.extended.push(v.clone()) }
+    a
+}
+
+/// Append a street address component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_street(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.street.push(v.clone()) }
+    a
+}
+
+/// Append a locality (city) component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_locality(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.locality.push(v.clone()) }
+    a
+}
+
+/// Append a region (state/province) component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_region(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.r#region.push(v.clone()) }
+    a
+}
+
+/// Append a postal code component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_postal_code(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.postal_code.push(v.clone()) }
+    a
+}
+
+/// Append a country name component to `adr` (ignoring empty strings).
+pub fn StructuredAddress.with_country(move adr: StructuredAddress, v: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    if !v.is_empty() { a.country.push(v.clone()) }
+    a
+}
+
+/// Append a `TYPE` parameter (e.g. `"work"`, `"home"`) to `adr`.
+pub fn StructuredAddress.with_type(move adr: StructuredAddress, t: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    a.meta.types.push(ascii_lower_str(t))
+    a
+}
+
+/// Set `PREF` rank on `adr`.
+pub fn StructuredAddress.with_pref(move adr: StructuredAddress, pref: u8) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    a.meta.pref = .Some(pref)
+    a
+}
+
+/// Set group prefix on `adr`.
+pub fn StructuredAddress.with_group(move adr: StructuredAddress, group: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    a.group = .Some(group.clone())
+    a
+}
+
+/// Set `LABEL` parameter on `adr`.
+pub fn StructuredAddress.with_label(move adr: StructuredAddress, label: str) -> StructuredAddress {
+    let a: StructuredAddress = move adr
+    a.meta.label = .Some(label.clone())
+    a
+}
+
+/// Top-level RFC 2426 (vCard 3.0) & RFC 6350 (vCard 4.0) contact card.
+@derive(Eq, Show)
+pub struct VCard {
+    pub version: VCardVersion = .V4_0,
+    pub formatted_names: Vec<TypedText> = [],
+    pub n: Option<StructuredName> = .None,
+    pub extra_names: Vec<StructuredName> = [],
+    pub nicknames: Vec<TypedList> = [],
+    pub emails: Vec<TypedText> = [],
+    pub tels: Vec<TypedText> = [],
+    pub adrs: Vec<StructuredAddress> = [],
+    pub orgs: Vec<OrgEntry> = [],
+    pub titles: Vec<TypedText> = [],
+    pub roles: Vec<TypedText> = [],
+    pub bday: Option<VCardDateEntry> = .None,
+    pub anniversary: Option<VCardDateEntry> = .None,
+    pub urls: Vec<TypedText> = [],
+    pub geos: Vec<GeoEntry> = [],
+    pub tzs: Vec<TypedText> = [],
+    pub uid: Option<str> = .None,
+    pub rev: Option<VCardDateEntry> = .None,
+    pub notes: Vec<TypedText> = [],
+    pub categories: Vec<TypedList> = [],
+    pub photos: Vec<TypedMedia> = [],
+    pub kind: Option<VCardKind> = .None,
+    pub impps: Vec<TypedText> = [],
+    pub langs: Vec<TypedText> = [],
+    pub gender: Option<VCardGender> = .None,
+    pub related: Vec<TypedText> = [],
+    pub keys: Vec<TypedMedia> = [],
+    pub prodid: Option<str> = .None,
+    pub properties: Vec<Property> = [],
+}
+
+/// Create a new vCard 4.0 with the given required formatted name (`FN`).
+pub fn VCard.v4(formatted_name: str) -> VCard {
+    let fns: Vec<TypedText> = Vec.with_capacity<TypedText>(1u64)
+    fns.push(TypedText.new(formatted_name))
+    VCard { version: .V4_0, formatted_names: fns }
+}
+
+/// Create a new vCard 3.0 with the given required formatted name (`FN`).
+pub fn VCard.v3(formatted_name: str) -> VCard {
+    let fns: Vec<TypedText> = Vec.with_capacity<TypedText>(1u64)
+    fns.push(TypedText.new(formatted_name))
+    VCard { version: .V3_0, formatted_names: fns }
+}
+
+/// Create an empty vCard (defaulting to version 4.0).
+pub fn VCard.empty() -> VCard {
+    VCard {}
+}
+
+/// Return the primary formatted name (`FN`), if present.
+pub fn VCard.formatted_name(card: VCard) -> Option<view str> {
+    if card.formatted_names.len() > 0u64 {
+        .Some(card.formatted_names[0u64].value)
+    } else {
+        .None
+    }
+}
+
+/// Append an `FN` entry to `card`.
+pub fn VCard.with_fn(move card: VCard, name: str) -> VCard {
+    let c: VCard = move card
+    c.formatted_names.push(TypedText.new(name))
+    c
+}
+
+/// Set the structured name (`N`) on `card`.
+pub fn VCard.with_n(move card: VCard, move n: StructuredName) -> VCard {
+    let c: VCard = move card
+    c.n = .Some(n)
+    c
+}
+
+/// Append a `NICKNAME` list to `card`.
+pub fn VCard.with_nickname(move card: VCard, nickname: str) -> VCard {
+    let c: VCard = move card
+    let vals: Vec<str> = Vec.with_capacity<str>(1u64)
+    vals.push(nickname.clone())
+    c.nicknames.push(TypedList.new(move vals))
+    c
+}
+
+/// Append an `EMAIL` entry to `card`.
+pub fn VCard.with_email(move card: VCard, move email: TypedText) -> VCard {
+    let c: VCard = move card
+    c.emails.push(email)
+    c
+}
+
+/// Append a `TEL` entry to `card`.
+pub fn VCard.with_tel(move card: VCard, move tel: TypedText) -> VCard {
+    let c: VCard = move card
+    c.tels.push(tel)
+    c
+}
+
+/// Append a structured `ADR` entry to `card`.
+pub fn VCard.with_adr(move card: VCard, move adr: StructuredAddress) -> VCard {
+    let c: VCard = move card
+    c.adrs.push(adr)
+    c
+}
+
+/// Append an `ORG` entry to `card`.
+pub fn VCard.with_org(move card: VCard, move units: Vec<str>) -> VCard {
+    let c: VCard = move card
+    c.orgs.push(OrgEntry.new(move units))
+    c
+}
+
+/// Append a `TITLE` entry to `card`.
+pub fn VCard.with_title(move card: VCard, title: str) -> VCard {
+    let c: VCard = move card
+    c.titles.push(TypedText.new(title))
+    c
+}
+
+/// Append a `ROLE` entry to `card`.
+pub fn VCard.with_role(move card: VCard, role: str) -> VCard {
+    let c: VCard = move card
+    c.roles.push(TypedText.new(role))
+    c
+}
+
+/// Set `BDAY` on `card`.
+pub fn VCard.with_bday(move card: VCard, move bday: VCardDateEntry) -> VCard {
+    let c: VCard = move card
+    c.bday = .Some(bday)
+    c
+}
+
+/// Set `ANNIVERSARY` on `card`.
+pub fn VCard.with_anniversary(move card: VCard, move ann: VCardDateEntry) -> VCard {
+    let c: VCard = move card
+    c.anniversary = .Some(ann)
+    c
+}
+
+/// Append a `URL` entry to `card`.
+pub fn VCard.with_url(move card: VCard, move url: TypedText) -> VCard {
+    let c: VCard = move card
+    c.urls.push(url)
+    c
+}
+
+/// Append a `GEO` entry to `card`.
+pub fn VCard.with_geo(move card: VCard, geo: Geo) -> VCard {
+    let c: VCard = move card
+    c.geos.push(GeoEntry { geo })
+    c
+}
+
+/// Append a `TZ` entry to `card`.
+pub fn VCard.with_tz(move card: VCard, tz: str) -> VCard {
+    let c: VCard = move card
+    c.tzs.push(TypedText.new(tz))
+    c
+}
+
+/// Set `UID` on `card`.
+pub fn VCard.with_uid(move card: VCard, uid: str) -> VCard {
+    let c: VCard = move card
+    c.uid = .Some(uid.clone())
+    c
+}
+
+/// Set `REV` on `card`.
+pub fn VCard.with_rev(move card: VCard, move rev: VCardDateEntry) -> VCard {
+    let c: VCard = move card
+    c.rev = .Some(rev)
+    c
+}
+
+/// Append a `NOTE` entry to `card`.
+pub fn VCard.with_note(move card: VCard, note: str) -> VCard {
+    let c: VCard = move card
+    c.notes.push(TypedText.new(note))
+    c
+}
+
+/// Append a `CATEGORIES` list to `card`.
+pub fn VCard.with_categories(move card: VCard, move cats: Vec<str>) -> VCard {
+    let c: VCard = move card
+    c.categories.push(TypedList.new(move cats))
+    c
+}
+
+/// Append a `PHOTO` entry to `card`.
+pub fn VCard.with_photo(move card: VCard, move photo: TypedMedia) -> VCard {
+    let c: VCard = move card
+    c.photos.push(photo)
+    c
+}
+
+/// Set `KIND` on `card`.
+pub fn VCard.with_kind(move card: VCard, move kind: VCardKind) -> VCard {
+    let c: VCard = move card
+    c.kind = .Some(kind)
+    c
+}
+
+/// Append an `IMPP` entry to `card`.
+pub fn VCard.with_impp(move card: VCard, move impp: TypedText) -> VCard {
+    let c: VCard = move card
+    c.impps.push(impp)
+    c
+}
+
+/// Append a `LANG` entry to `card`.
+pub fn VCard.with_lang(move card: VCard, move lang: TypedText) -> VCard {
+    let c: VCard = move card
+    c.langs.push(lang)
+    c
+}
+
+/// Set `GENDER` on `card`.
+pub fn VCard.with_gender(move card: VCard, move gender: VCardGender) -> VCard {
+    let c: VCard = move card
+    c.gender = .Some(gender)
+    c
+}
+
+/// Append a `RELATED` entry to `card`.
+pub fn VCard.with_related(move card: VCard, move rel: TypedText) -> VCard {
+    let c: VCard = move card
+    c.related.push(rel)
+    c
+}
+
+/// Append a `KEY` entry to `card`.
+pub fn VCard.with_key(move card: VCard, move key: TypedMedia) -> VCard {
+    let c: VCard = move card
+    c.keys.push(key)
+    c
+}
+
+/// Set `PRODID` on `card`.
+pub fn VCard.with_prodid(move card: VCard, prodid: str) -> VCard {
+    let c: VCard = move card
+    c.prodid = .Some(prodid.clone())
+    c
+}
+
+/// Append an extra/custom `Property` to `card`.
+pub fn VCard.with_property(move card: VCard, move prop: Property) -> VCard {
+    let c: VCard = move card
+    c.properties.push(prop)
+    c
+}
+
+// ---------------------------------------------------------------------------
+// vCard 3.0 & 4.0 Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_vcard_media(
+    vb: [u8],
+    move group: Option<str>,
+    move meta: PropertyMeta,
+    encoding: Option<str>,
+    strict: bool,
+) -> TypedMedia fails { ParseError } {
+    let is_b64: bool = match encoding {
+        .Some(e) => e == "b" || e == "base64",
+        .None => false,
+    }
+    if is_b64 {
+        let res: Result<Binary, ParseError> = try Binary.from_base64_bytes(vb)
+        match res {
+            .Ok(bin) => {
+                let mt: Option<str> = if meta.mediatype is .Some(m) {
+                    .Some(m.clone())
+                } else if meta.types.len() > 0u64 {
+                    .Some(meta.types[0u64].clone())
+                } else {
+                    .None
+                }
+                return TypedMedia { value: .Binary { data: bin, media_type: mt }, group, meta }
+            },
+            .Err(e) => if strict {
+                fail e
+            } else {
+                return TypedMedia { value: .Uri(bytes_to_str_lossy(vb)), group, meta }
+            },
+        }
+    }
+    if DataUri.parse_bytes(vb) is .Some(du) {
+        return TypedMedia {
+            value: .Binary { data: du.data, media_type: du.media_type },
+            group,
+            meta,
+        }
+    }
+    TypedMedia { value: .Uri(bytes_to_str_lossy(trim_ascii_bytes(vb))), group, meta }
+}
+
+priv fn parse_vcard_date_entry(
+    vb: [u8],
+    move group: Option<str>,
+    move meta: PropertyMeta,
+    unescape_colon: bool,
+) -> VCardDateEntry {
+    let force_text: bool = match meta.value_type {
+        .Some(vt) => vt == "text",
+        .None => false,
+    }
+    if force_text {
+        return VCardDateEntry {
+            value: .Text(unescape_text_bytes(vb, unescape_colon)),
+            group,
+            meta,
+        }
+    }
+    let parsed: Result<PartialDateTime, ParseError> = try PartialDateTime.parse_bytes(vb)
+    match parsed {
+        .Ok(pdt) => VCardDateEntry { value: .DateTime(pdt), group, meta },
+        .Err(_) => VCardDateEntry {
+            value: .Text(unescape_text_bytes(vb, unescape_colon)),
+            group,
+            meta,
+        },
+    }
+}
+
+priv fn parse_structured_name(
+    vb: [u8],
+    move group: Option<str>,
+    move meta: PropertyMeta,
+    unescape_colon: bool,
+) -> StructuredName {
+    let parts: Vec<Vec<str>> = split_structured_fields(vb, unescape_colon)
+    let n: StructuredName = StructuredName { group, meta }
+    if parts.len() > 0u64 { n.family = parts[0u64].clone() }
+    if parts.len() > 1u64 { n.given = parts[1u64].clone() }
+    if parts.len() > 2u64 { n.additional = parts[2u64].clone() }
+    if parts.len() > 3u64 { n.prefixes = parts[3u64].clone() }
+    if parts.len() > 4u64 { n.suffixes = parts[4u64].clone() }
+    n
+}
+
+priv fn parse_structured_address(
+    vb: [u8],
+    move group: Option<str>,
+    move meta: PropertyMeta,
+    unescape_colon: bool,
+) -> StructuredAddress {
+    let parts: Vec<Vec<str>> = split_structured_fields(vb, unescape_colon)
+    let adr: StructuredAddress = StructuredAddress { group, meta }
+    if parts.len() > 0u64 { adr.po_box = parts[0u64].clone() }
+    if parts.len() > 1u64 { adr.extended = parts[1u64].clone() }
+    if parts.len() > 2u64 { adr.street = parts[2u64].clone() }
+    if parts.len() > 3u64 { adr.locality = parts[3u64].clone() }
+    if parts.len() > 4u64 { adr.r#region = parts[4u64].clone() }
+    if parts.len() > 5u64 { adr.postal_code = parts[5u64].clone() }
+    if parts.len() > 6u64 { adr.country = parts[6u64].clone() }
+    adr
+}
+
+/// Parse the body of a `VCARD` after `BEGIN:VCARD` has already been consumed.
+priv fn parse_vcard_body(
+    mut sc: LineScanner,
+    src: [u8],
+    opts: ParseOptions,
+) -> VCard fails { ParseError } {
+    let strict: bool = opts.mode is .Strict
+    let card: VCard = VCard.empty()
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VCARD" }
+                }
+                return card
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, true, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VCARD") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VCARD",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return card
+        }
+        let is_v3: bool = card.version.is_v3()
+
+        if eq_ascii_ci_str(nb, "VERSION") {
+            card.version = VCardVersion.parse_bytes(vb)
+        } else if eq_ascii_ci_str(nb, "FN") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.formatted_names.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "N") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let sn: StructuredName = parse_structured_name(vb, move raw.group, move meta, is_v3)
+            if card.n.is_none() {
+                card.n = .Some(sn)
+            } else {
+                card.extra_names.push(sn)
+            }
+        } else if eq_ascii_ci_str(nb, "NICKNAME") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let vals: Vec<str> = split_escaped_bytes(vb, 44u8, true, is_v3)
+            card.nicknames.push(TypedList { values: vals, group: raw.group, meta })
+        } else if eq_ascii_ci_str(nb, "EMAIL") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.emails.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "TEL") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let is_uri: bool = match meta.value_type {
+                .Some(vt) => vt == "uri",
+                .None => starts_with_ascii_ci(vb, "tel:"),
+            }
+            let val: str = if is_uri {
+                bytes_to_str_lossy(trim_ascii_bytes(vb))
+            } else {
+                unescape_text_bytes(vb, is_v3)
+            }
+            card.tels.push(TypedText { value: val, group: raw.group, meta })
+        } else if eq_ascii_ci_str(nb, "ADR") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.adrs.push(parse_structured_address(vb, move raw.group, move meta, is_v3))
+        } else if eq_ascii_ci_str(nb, "ORG") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let units: Vec<str> = split_escaped_bytes(vb, 59u8, true, is_v3)
+            card.orgs.push(OrgEntry { units, group: raw.group, meta })
+        } else if eq_ascii_ci_str(nb, "TITLE") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.titles.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "ROLE") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.roles.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "BDAY") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.bday = .Some(parse_vcard_date_entry(vb, move raw.group, move meta, is_v3))
+        } else if eq_ascii_ci_str(nb, "ANNIVERSARY") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.anniversary = .Some(parse_vcard_date_entry(vb, move raw.group, move meta, is_v3))
+        } else if eq_ascii_ci_str(nb, "URL") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.urls.push(TypedText {
+                value: bytes_to_str_lossy(trim_ascii_bytes(vb)),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "GEO") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let res: Result<Geo, ParseError> = try Geo.parse_vcard_bytes(vb)
+            match res {
+                .Ok(g) => card.geos.push(GeoEntry { geo: g, group: raw.group, meta }),
+                .Err(e) => if strict {
+                    fail e
+                } else {
+                    card.properties.push(Property {
+                        group: raw.group,
+                        name: "GEO",
+                        params: meta.params,
+                        value: bytes_to_str_lossy(vb),
+                    })
+                },
+            }
+        } else if eq_ascii_ci_str(nb, "TZ") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.tzs.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "UID") {
+            card.uid = .Some(unescape_text_bytes(vb, is_v3))
+        } else if eq_ascii_ci_str(nb, "REV") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.rev = .Some(parse_vcard_date_entry(vb, move raw.group, move meta, is_v3))
+        } else if eq_ascii_ci_str(nb, "NOTE") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.notes.push(TypedText {
+                value: unescape_text_bytes(vb, is_v3),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "CATEGORIES") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let vals: Vec<str> = split_escaped_bytes(vb, 44u8, true, is_v3)
+            card.categories.push(TypedList { values: vals, group: raw.group, meta })
+        } else if eq_ascii_ci_str(nb, "PHOTO") {
+            let (meta, enc) = extract_vcard_meta(move raw.params)
+            card.photos.push(parse_vcard_media(vb, move raw.group, move meta, enc, strict)?)
+        } else if eq_ascii_ci_str(nb, "KIND") {
+            card.kind = .Some(VCardKind.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "IMPP") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.impps.push(TypedText {
+                value: bytes_to_str_lossy(trim_ascii_bytes(vb)),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "LANG") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            card.langs.push(TypedText {
+                value: bytes_to_str_lossy(trim_ascii_bytes(vb)),
+                group: raw.group,
+                meta,
+            })
+        } else if eq_ascii_ci_str(nb, "GENDER") {
+            let parts: Vec<str> = split_escaped_bytes(vb, 59u8, true, is_v3)
+            let sex: Option<VCardSex> = if parts.len() > 0u64 && !parts[0u64].is_empty() {
+                let sb: [u8] = parts[0u64]
+                VCardSex.parse_bytes(sb)
+            } else {
+                .None
+            }
+            let identity: Option<str> = if parts.len() > 1u64 && !parts[1u64].is_empty() {
+                .Some(parts[1u64].clone())
+            } else {
+                .None
+            }
+            card.gender = .Some(VCardGender { sex, identity })
+        } else if eq_ascii_ci_str(nb, "RELATED") {
+            let (meta, _) = extract_vcard_meta(move raw.params)
+            let is_text: bool = match meta.value_type {
+                .Some(vt) => vt == "text",
+                .None => false,
+            }
+            let val: str = if is_text {
+                unescape_text_bytes(vb, is_v3)
+            } else {
+                bytes_to_str_lossy(trim_ascii_bytes(vb))
+            }
+            card.related.push(TypedText { value: val, group: raw.group, meta })
+        } else if eq_ascii_ci_str(nb, "KEY") {
+            let (meta, enc) = extract_vcard_meta(move raw.params)
+            card.keys.push(parse_vcard_media(vb, move raw.group, move meta, enc, strict)?)
+        } else if eq_ascii_ci_str(nb, "PRODID") {
+            card.prodid = .Some(unescape_text_bytes(vb, is_v3))
+        } else {
+            card.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    card
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6350 / RFC 2426 Serializer (75-octet UTF-8-safe folding)
+// ---------------------------------------------------------------------------
+
+priv fn write_vcard_meta(mut w: FoldingWriter, meta: PropertyMeta, is_v3: bool) {
+    if is_v3 {
+        if !meta.types.is_empty() || meta.pref.is_some() {
+            w.write_str(";TYPE=")
+            let wrote: bool = false
+            for t in meta.types {
+                if wrote { w.write_ascii_byte(44u8) }
+                w.write_param_value(t, false)
+                wrote = true
+            }
+            if meta.pref.is_some() {
+                if wrote { w.write_ascii_byte(44u8) }
+                w.write_str("pref")
+            }
+        }
+    } else {
+        if !meta.types.is_empty() {
+            w.write_str(";TYPE=")
+            if meta.types.len() == 1u64 {
+                w.write_param_value(meta.types[0u64], false)
+            } else {
+                for i in 0u64..meta.types.len() {
+                    if i > 0u64 { w.write_ascii_byte(44u8) }
+                    w.write_param_value(meta.types[i], false)
+                }
+            }
+        }
+        if meta.pref is .Some(p) {
+            w.write_str(";PREF=")
+            w.write_u64(p.to_u64())
+        }
+    }
+    if meta.mediatype is .Some(mt) {
+        w.write_str(";MEDIATYPE=")
+        w.write_param_value(mt, false)
+    }
+    if meta.altid is .Some(aid) {
+        w.write_str(";ALTID=")
+        w.write_param_value(aid, false)
+    }
+    if !meta.pid.is_empty() {
+        w.write_str(";PID=")
+        for i in 0u64..meta.pid.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_param_value(meta.pid[i], false)
+        }
+    }
+    if meta.language is .Some(lang) {
+        w.write_str(";LANGUAGE=")
+        w.write_param_value(lang, false)
+    }
+    if meta.label is .Some(lbl) {
+        w.write_str(";LABEL=")
+        w.write_param_value(lbl, true)
+    }
+    if meta.value_type is .Some(vt) {
+        w.write_str(";VALUE=")
+        w.write_param_value(vt, false)
+    }
+    if !meta.sort_as.is_empty() {
+        w.write_str(";SORT-AS=")
+        for i in 0u64..meta.sort_as.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_param_value(meta.sort_as[i], false)
+        }
+    }
+    if meta.geo is .Some(g) {
+        w.write_str(";GEO=")
+        w.write_param_value(g, true)
+    }
+    if meta.tz is .Some(tz) {
+        w.write_str(";TZ=")
+        w.write_param_value(tz, false)
+    }
+    if meta.calscale is .Some(cs) {
+        w.write_str(";CALSCALE=")
+        w.write_param_value(cs, false)
+    }
+    w.write_params(meta.params.view_of())
+}
+
+priv fn write_group_name(mut w: FoldingWriter, group: Option<str>, name: str) {
+    if group is .Some(g) {
+        w.write_str(g)
+        w.write_ascii_byte(46u8)
+    }
+    w.write_str(name)
+}
+
+priv fn write_typed_text(mut w: FoldingWriter, name: str, item: TypedText, is_v3: bool, raw_uri: bool) {
+    write_group_name(mut w, item.group, name)
+    write_vcard_meta(mut w, item.meta, is_v3)
+    w.write_ascii_byte(58u8)
+    if raw_uri {
+        w.write_str(item.value)
+    } else {
+        w.write_escaped_text(item.value, TextEscape.all())
+    }
+    w.end_line()
+}
+
+priv fn write_typed_list(mut w: FoldingWriter, name: str, item: TypedList, is_v3: bool) {
+    write_group_name(mut w, item.group, name)
+    write_vcard_meta(mut w, item.meta, is_v3)
+    w.write_ascii_byte(58u8)
+    for i in 0u64..item.values.len() {
+        if i > 0u64 { w.write_ascii_byte(44u8) }
+        w.write_escaped_text(item.values[i], TextEscape.all())
+    }
+    w.end_line()
+}
+
+priv fn write_structured_sublist(mut w: FoldingWriter, items: [str]) {
+    for i in 0u64..items.len() {
+        if i > 0u64 { w.write_ascii_byte(44u8) }
+        w.write_escaped_text(items[i], TextEscape.all())
+    }
+}
+
+priv fn write_structured_name(mut w: FoldingWriter, sn: StructuredName, is_v3: bool) {
+    write_group_name(mut w, sn.group, "N")
+    write_vcard_meta(mut w, sn.meta, is_v3)
+    w.write_ascii_byte(58u8)
+    write_structured_sublist(mut w, sn.family.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, sn.given.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, sn.additional.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, sn.prefixes.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, sn.suffixes.view_of())
+    w.end_line()
+}
+
+priv fn write_structured_address(mut w: FoldingWriter, adr: StructuredAddress, is_v3: bool) {
+    write_group_name(mut w, adr.group, "ADR")
+    write_vcard_meta(mut w, adr.meta, is_v3)
+    w.write_ascii_byte(58u8)
+    write_structured_sublist(mut w, adr.po_box.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.extended.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.street.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.locality.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.r#region.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.postal_code.view_of())
+    w.write_ascii_byte(59u8)
+    write_structured_sublist(mut w, adr.country.view_of())
+    w.end_line()
+}
+
+priv fn write_vcard_date(mut w: FoldingWriter, name: str, entry: VCardDateEntry, is_v3: bool) {
+    write_group_name(mut w, entry.group, name)
+    write_vcard_meta(mut w, entry.meta, is_v3)
+    w.write_ascii_byte(58u8)
+    match entry.value {
+        .DateTime(pdt) => {
+            if is_v3 {
+                w.write_str(pdt.to_iso())
+            } else {
+                w.write_str(pdt.to_vcard_4())
+            }
+        },
+        .Text(t) => w.write_escaped_text(t, TextEscape.all()),
+    }
+    w.end_line()
+}
+
+priv fn write_vcard_media(mut w: FoldingWriter, name: str, item: TypedMedia, is_v3: bool) {
+    write_group_name(mut w, item.group, name)
+    write_vcard_meta(mut w, item.meta, is_v3)
+    match item.value {
+        .Uri(u) => {
+            w.write_ascii_byte(58u8)
+            w.write_str(u)
+        },
+        .Binary { data, media_type } => {
+            if is_v3 {
+                w.write_str(";ENCODING=b")
+                w.write_ascii_byte(58u8)
+                w.write_str(data.to_base64())
+            } else {
+                w.write_ascii_byte(58u8)
+                w.write_str("data:")
+                if media_type is .Some(mt) {
+                    w.write_str(mt)
+                }
+                w.write_str(";base64,")
+                w.write_str(data.to_base64())
+            }
+        },
+    }
+    w.end_line()
+}
+
+/// Write `card` in RFC 6350 / RFC 2426 format with 75-octet UTF-8-safe folding into `w`.
+pub fn VCard.write_vcf(card: VCard, mut w: FoldingWriter) {
+    let is_v3: bool = card.version.is_v3()
+    w.write_str("BEGIN:VCARD")
+    w.end_line()
+    w.write_raw_property(.None, "VERSION", [], card.version.to_vcf())
+    if card.kind is .Some(k) {
+        w.write_raw_property(.None, "KIND", [], k.to_vcf())
+    }
+    for fn_item in card.formatted_names {
+        write_typed_text(mut w, "FN", fn_item, is_v3, false)
+    }
+    if card.n is .Some(sn) {
+        write_structured_name(mut w, sn, is_v3)
+    }
+    for extra_n in card.extra_names {
+        write_structured_name(mut w, extra_n, is_v3)
+    }
+    for nick in card.nicknames {
+        write_typed_list(mut w, "NICKNAME", nick, is_v3)
+    }
+    for photo in card.photos {
+        write_vcard_media(mut w, "PHOTO", photo, is_v3)
+    }
+    if card.bday is .Some(bd) {
+        write_vcard_date(mut w, "BDAY", bd, is_v3)
+    }
+    if card.anniversary is .Some(an) {
+        write_vcard_date(mut w, "ANNIVERSARY", an, is_v3)
+    }
+    if card.gender is .Some(g) {
+        w.write_str("GENDER:")
+        if g.sex is .Some(sx) { w.write_str(sx.to_vcf()) }
+        if g.identity is .Some(id) {
+            w.write_ascii_byte(59u8)
+            w.write_escaped_text(id, TextEscape.all())
+        }
+        w.end_line()
+    }
+    for adr in card.adrs {
+        write_structured_address(mut w, adr, is_v3)
+    }
+    for tel in card.tels {
+        let tb: [u8] = tel.value
+        let raw: bool = match tel.meta.value_type {
+            .Some(vt) => vt == "uri",
+            .None => starts_with_ascii_ci(tb, "tel:"),
+        }
+        write_typed_text(mut w, "TEL", tel, is_v3, raw)
+    }
+    for email in card.emails {
+        write_typed_text(mut w, "EMAIL", email, is_v3, false)
+    }
+    for impp in card.impps {
+        write_typed_text(mut w, "IMPP", impp, is_v3, true)
+    }
+    for lang in card.langs {
+        write_typed_text(mut w, "LANG", lang, is_v3, true)
+    }
+    for tz in card.tzs {
+        write_typed_text(mut w, "TZ", tz, is_v3, false)
+    }
+    for ge in card.geos {
+        write_group_name(mut w, ge.group, "GEO")
+        write_vcard_meta(mut w, ge.meta, is_v3)
+        w.write_ascii_byte(58u8)
+        w.write_str(if is_v3 { ge.geo.to_ical() } else { ge.geo.to_vcard_4() })
+        w.end_line()
+    }
+    for title in card.titles {
+        write_typed_text(mut w, "TITLE", title, is_v3, false)
+    }
+    for role in card.roles {
+        write_typed_text(mut w, "ROLE", role, is_v3, false)
+    }
+    for org in card.orgs {
+        write_group_name(mut w, org.group, "ORG")
+        write_vcard_meta(mut w, org.meta, is_v3)
+        w.write_ascii_byte(58u8)
+        for i in 0u64..org.units.len() {
+            if i > 0u64 { w.write_ascii_byte(59u8) }
+            w.write_escaped_text(org.units[i], TextEscape.all())
+        }
+        w.end_line()
+    }
+    for rel in card.related {
+        let raw: bool = match rel.meta.value_type {
+            .Some(vt) => vt != "text",
+            .None => true,
+        }
+        write_typed_text(mut w, "RELATED", rel, is_v3, raw)
+    }
+    for cat in card.categories {
+        write_typed_list(mut w, "CATEGORIES", cat, is_v3)
+    }
+    for note in card.notes {
+        write_typed_text(mut w, "NOTE", note, is_v3, false)
+    }
+    if card.prodid is .Some(p) {
+        w.write_text_property(.None, "PRODID", [], p)
+    }
+    if card.rev is .Some(r) {
+        write_vcard_date(mut w, "REV", r, is_v3)
+    }
+    if card.uid is .Some(u) {
+        w.write_text_property(.None, "UID", [], u)
+    }
+    for url in card.urls {
+        write_typed_text(mut w, "URL", url, is_v3, true)
+    }
+    for key in card.keys {
+        write_vcard_media(mut w, "KEY", key, is_v3)
+    }
+    for prop in card.properties {
+        w.write_raw_property(prop.group, prop.name, prop.params.view_of(), prop.value)
+    }
+    w.write_str("END:VCARD")
+    w.end_line()
+}
+
+/// Serialize `card` to an RFC 6350 / RFC 2426 vCard string with CRLF line endings and 75-octet
+/// UTF-8 folding.
+pub fn VCard.to_vcf(card: VCard) -> str {
+    let w: FoldingWriter = FoldingWriter.with_capacity(1024u64)
+    card.write_vcf(mut w)
+    w.finish()
+}

@@ -1,0 +1,84 @@
+/// Error types and parse configuration options for `calcard`.
+namespace calcard
+
+/// Parsing strictness policy.
+///
+/// `Lenient` follows Postel's law (accepting real-world deviations such as missing optional
+/// separators, minor formatting quirks, or trailing unknown lines) while still rejecting
+/// fundamentally invalid structure when no calendar/card can be recognized. `Strict` enforces
+/// RFC 5545 / RFC 6350 syntax, balanced `BEGIN`/`END` pairs, and valid typed values.
+@derive(Copy, Eq, Show)
+pub enum ParseMode {
+    Lenient,
+    Strict,
+}
+
+/// Configuration options controlling content-line and object parsing.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Strictness mode (`Lenient` by default).
+    pub mode: ParseMode = .Lenient,
+    /// Maximum component nesting depth allowed while parsing iCalendar components (guards
+    /// against pathological inputs).
+    pub max_depth: u64 = 64,
+}
+
+/// Construct default lenient parse options.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions { mode: .Lenient, max_depth: 64 }
+}
+
+/// Construct strict RFC-conformant parse options.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions { mode: .Strict, max_depth: 64 }
+}
+
+/// Return a copy of `opts` with `mode` set.
+pub fn ParseOptions.with_mode(opts: ParseOptions, mode: ParseMode) -> ParseOptions {
+    ParseOptions { mode, ..opts }
+}
+
+/// Return a copy of `opts` with `max_depth` set.
+pub fn ParseOptions.with_max_depth(opts: ParseOptions, max_depth: u64) -> ParseOptions {
+    ParseOptions { max_depth, ..opts }
+}
+
+/// Errors produced while parsing iCalendar, vCard, or typed RFC 5545 / RFC 6350 values.
+@derive(Eq, Show)
+pub enum ParseError {
+    /// Input ended before a required object or component was found.
+    UnexpectedEof { pub offset: u64, pub line: u64, pub expected: str },
+    /// Expected a `BEGIN:VCALENDAR` or `BEGIN:VCARD` header.
+    ExpectedBegin { pub offset: u64, pub line: u64, pub expected: str, pub found: str },
+    /// Encountered an `END:<name>` that did not match the currently open component.
+    MismatchedEnd { pub offset: u64, pub line: u64, pub expected: str, pub found: str },
+    /// A component (`VCALENDAR`, `VEVENT`, `VCARD`, etc.) was not closed before EOF.
+    UnterminatedComponent { pub offset: u64, pub line: u64, pub component: str },
+    /// A content line was malformed (missing `:`, empty property name, unterminated quote, etc.).
+    InvalidLine { pub offset: u64, pub line: u64, pub detail: str },
+    /// A typed value (`DATE`, `DATE-TIME`, `DURATION`, `PERIOD`, `UTC-OFFSET`, `GEO`, `RRULE`,
+    /// `BINARY`, etc.) could not be parsed.
+    InvalidValue { pub offset: u64, pub line: u64, pub kind: str, pub detail: str },
+    /// Component nesting exceeded `ParseOptions.max_depth`.
+    MaxDepthExceeded { pub offset: u64, pub line: u64, pub max_depth: u64 },
+}
+
+/// Format a `ParseError` as a human-readable diagnostic string.
+pub fn ParseError.format(e: ParseError) -> str {
+    match e {
+        .UnexpectedEof { offset, line, expected } =>
+            "unexpected end of input at line ${line} (byte ${offset}): expected ${expected}",
+        .ExpectedBegin { offset, line, expected, found } =>
+            "expected BEGIN:${expected} at line ${line} (byte ${offset}), found '${found}'",
+        .MismatchedEnd { offset, line, expected, found } =>
+            "mismatched END:${found} at line ${line} (byte ${offset}), expected END:${expected}",
+        .UnterminatedComponent { offset, line, component } =>
+            "unterminated component ${component} at line ${line} (byte ${offset})",
+        .InvalidLine { offset, line, detail } =>
+            "invalid content line at line ${line} (byte ${offset}): ${detail}",
+        .InvalidValue { offset, line, kind, detail } =>
+            "invalid ${kind} value at line ${line} (byte ${offset}): ${detail}",
+        .MaxDepthExceeded { offset, line, max_depth } =>
+            "maximum component nesting depth (${max_depth}) exceeded at line ${line} (byte ${offset})",
+    }
+}

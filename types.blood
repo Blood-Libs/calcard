@@ -1,0 +1,1896 @@
+/// Core RFC 5545 / RFC 6350 value types, parameters, properties, dates, durations, periods,
+/// UTC offsets, geographic coordinates, Base64 binaries, and recurrence rules (`RRULE`).
+namespace calcard
+
+/// A content-line parameter (`NAME=VAL1,VAL2`), preserving original case of values and
+/// supporting multi-valued comma lists.
+@derive(Eq, Show)
+pub struct Parameter {
+    /// Parameter name (normalized uppercase ASCII on parse, e.g. `"TZID"`, `"CN"`, `"TYPE"`).
+    pub name: str,
+    /// One or more parameter values.
+    pub values: Vec<str>,
+}
+
+/// Construct a single-valued parameter.
+pub fn Parameter.new(name: str, value: str) -> Parameter {
+    let values: Vec<str> = Vec.with_capacity<str>(1u64)
+    values.push(value.clone())
+    Parameter { name: name.clone(), values }
+}
+
+/// Construct a multi-valued parameter.
+pub fn Parameter.with_values(name: str, move values: Vec<str>) -> Parameter {
+    Parameter { name: name.clone(), values }
+}
+
+/// Return the first value of `p`, if any.
+pub fn Parameter.first(p: Parameter) -> Option<view str> {
+    p.values.get_view(0u64)
+}
+
+/// Return `true` iff any value in `p` matches `target` case-insensitively (ASCII).
+pub fn Parameter.has_value_ci(p: Parameter, target: str) -> bool {
+    for v in p.values {
+        if str_eq_ascii_ci(v, target) { return true }
+    }
+    false
+}
+
+/// A generic unfolded content-line property (`[GROUP.]NAME *(;PARAM=VAL) : VALUE`).
+@derive(Eq, Show)
+pub struct Property {
+    /// Optional vCard property group prefix (e.g. `"item1"` in `item1.EMAIL:...`).
+    pub group: Option<str> = .None,
+    /// Property name (normalized uppercase ASCII, e.g. `"X-WR-CALNAME"`).
+    pub name: str,
+    /// Property parameters in encounter order.
+    pub params: Vec<Parameter>,
+    /// Raw property value string.
+    pub value: str,
+}
+
+/// Construct a property without group or parameters.
+pub fn Property.new(name: str, value: str) -> Property {
+    Property { group: .None, name: name.clone(), params: [], value: value.clone() }
+}
+
+/// Attach a group prefix to `p` (consuming builder).
+pub fn Property.with_group(move p: Property, group: str) -> Property {
+    let out: Property = move p
+    out.group = .Some(group.clone())
+    out
+}
+
+/// Append a single-valued parameter to `p` (consuming builder).
+pub fn Property.with_param(move p: Property, name: str, value: str) -> Property {
+    let out: Property = move p
+    out.params.push(Parameter.new(name, value))
+    out
+}
+
+/// Append a multi-valued parameter to `p` (consuming builder).
+pub fn Property.with_param_values(move p: Property, name: str, move values: Vec<str>) -> Property {
+    let out: Property = move p
+    out.params.push(Parameter.with_values(name, move values))
+    out
+}
+
+/// Find the first parameter whose name matches `name` case-insensitively (ASCII).
+pub fn Property.param(p: Property, name: str) -> Option<view Parameter> {
+    for i in 0u64..p.params.len() {
+        if str_eq_ascii_ci(p.params[i].name, name) {
+            return p.params.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Return the first value of the first parameter matching `name` (case-insensitive ASCII).
+pub fn Property.param_first(p: Property, name: str) -> Option<view str> {
+    for i in 0u64..p.params.len() {
+        if str_eq_ascii_ci(p.params[i].name, name) {
+            return p.params[i].values.get_view(0u64)
+        }
+    }
+    .None
+}
+
+/// Collect all values across every parameter on `p` matching `name` (case-insensitive ASCII).
+pub fn Property.param_values(p: Property, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for param in p.params {
+        if str_eq_ascii_ci(param.name, name) {
+            for v in param.values {
+                out.push(v.clone())
+            }
+        }
+    }
+    out
+}
+
+/// RFC 5545 `DATE` (`YYYYMMDD`).
+@derive(Copy, Eq, Ord, Show)
+pub struct Date {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+}
+
+/// Construct a validated calendar date.
+pub fn Date.new(year: u16, month: u8, day: u8) -> Date fails { ParseError } {
+    if !is_valid_date(year, month, day) {
+        fail ParseError.InvalidValue {
+            offset: 0u64,
+            line: 0u64,
+            kind: "DATE",
+            detail: "invalid calendar date ${year}-${month}-${day}",
+        }
+    }
+    Date { year, month, day }
+}
+
+/// Parse an RFC 5545 `YYYYMMDD` (or ISO `YYYY-MM-DD`) date from bytes.
+pub fn Date.parse_bytes(bytes: [u8]) -> Date fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let n: u64 = s.len()
+    let year_opt: Option<u16> = .None
+    let month_opt: Option<u8> = .None
+    let day_opt: Option<u8> = .None
+    if n == 8u64 {
+        year_opt = parse_u16_4(s, 0u64)
+        month_opt = parse_u8_2(s, 4u64)
+        day_opt = parse_u8_2(s, 6u64)
+    } else if n == 10u64 && s[4u64] == 45u8 && s[7u64] == 45u8 {
+        year_opt = parse_u16_4(s, 0u64)
+        month_opt = parse_u8_2(s, 5u64)
+        day_opt = parse_u8_2(s, 8u64)
+    }
+    match (year_opt, month_opt, day_opt) {
+        (.Some(year), .Some(month), .Some(day)) if is_valid_date(year, month, day) =>
+            Date { year, month, day },
+        _ => fail ParseError.InvalidValue {
+            offset: 0u64,
+            line: 0u64,
+            kind: "DATE",
+            detail: bytes_to_str_lossy(s),
+        },
+    }
+}
+
+/// Parse an RFC 5545 `YYYYMMDD` (or ISO `YYYY-MM-DD`) date from `str`.
+pub fn Date.parse(s: str) -> Date fails { ParseError } {
+    let b: [u8] = s
+    Date.parse_bytes(b)?
+}
+
+/// Serialize `d` in RFC 5545 basic format (`YYYYMMDD`).
+pub fn Date.to_ics(d: Date) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_pad4(mut buf, d.year)
+    push_pad2(mut buf, d.month)
+    push_pad2(mut buf, d.day)
+    buf.into_str_lossy()
+}
+
+/// Serialize `d` in ISO 8601 extended format (`YYYY-MM-DD`).
+pub fn Date.to_iso(d: Date) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+    push_pad4(mut buf, d.year)
+    buf.push_byte(45u8)
+    push_pad2(mut buf, d.month)
+    buf.push_byte(45u8)
+    push_pad2(mut buf, d.day)
+    buf.into_str_lossy()
+}
+
+/// RFC 5545 `UTC-OFFSET` (`[+-]HHMM[SS]`).
+@derive(Copy, Eq, Show)
+pub struct UtcOffset {
+    pub negative: bool,
+    pub hours: u8,
+    pub minutes: u8,
+    pub seconds: u8 = 0u8,
+}
+
+/// Construct a validated `UtcOffset`.
+pub fn UtcOffset.new(negative: bool, hours: u8, minutes: u8, seconds: u8) -> UtcOffset fails { ParseError } {
+    if hours > 23u8 || minutes > 59u8 || seconds > 59u8 {
+        fail ParseError.InvalidValue {
+            offset: 0u64,
+            line: 0u64,
+            kind: "UTC-OFFSET",
+            detail: "offset component out of range",
+        }
+    }
+    UtcOffset { negative, hours, minutes, seconds }
+}
+
+/// Parse an RFC 5545 or ISO 8601 UTC offset (`+0200`, `-0500`, `+011212`, `-06:00`, `Z`).
+pub fn UtcOffset.parse_bytes(bytes: [u8]) -> UtcOffset fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let n: u64 = s.len()
+    if n == 1u64 && (s[0u64] == 90u8 || s[0u64] == 122u8) {
+        return UtcOffset { negative: false, hours: 0u8, minutes: 0u8, seconds: 0u8 }
+    }
+    if n < 3u64 {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "UTC-OFFSET", detail: bytes_to_str_lossy(s) }
+    }
+    let negative: bool = if s[0u64] == 45u8 {
+        true
+    } else if s[0u64] == 43u8 {
+        false
+    } else {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "UTC-OFFSET", detail: bytes_to_str_lossy(s) }
+    }
+    let h_opt: Option<u8> = .None
+    let m_opt: Option<u8> = .Some(0u8)
+    let sec_opt: Option<u8> = .Some(0u8)
+    if n == 3u64 {
+        h_opt = parse_u8_2(s, 1u64)
+    } else if n == 5u64 {
+        h_opt = parse_u8_2(s, 1u64)
+        m_opt = parse_u8_2(s, 3u64)
+    } else if n == 6u64 && s[3u64] == 58u8 {
+        h_opt = parse_u8_2(s, 1u64)
+        m_opt = parse_u8_2(s, 4u64)
+    } else if n == 7u64 {
+        h_opt = parse_u8_2(s, 1u64)
+        m_opt = parse_u8_2(s, 3u64)
+        sec_opt = parse_u8_2(s, 5u64)
+    } else if n == 9u64 && s[3u64] == 58u8 && s[6u64] == 58u8 {
+        h_opt = parse_u8_2(s, 1u64)
+        m_opt = parse_u8_2(s, 4u64)
+        sec_opt = parse_u8_2(s, 7u64)
+    }
+    match (h_opt, m_opt, sec_opt) {
+        (.Some(h), .Some(m), .Some(sec)) if h <= 23u8 && m <= 59u8 && sec <= 59u8 =>
+            UtcOffset { negative, hours: h, minutes: m, seconds: sec },
+        _ => fail ParseError.InvalidValue {
+            offset: 0u64,
+            line: 0u64,
+            kind: "UTC-OFFSET",
+            detail: bytes_to_str_lossy(s),
+        },
+    }
+}
+
+/// Parse a `UtcOffset` from `str`.
+pub fn UtcOffset.parse(s: str) -> UtcOffset fails { ParseError } {
+    let b: [u8] = s
+    UtcOffset.parse_bytes(b)?
+}
+
+/// Total signed offset in seconds from UTC.
+pub fn UtcOffset.to_seconds(o: UtcOffset) -> i32 {
+    let total: i32 = o.hours.to_i32() * 3600i32 + o.minutes.to_i32() * 60i32 + o.seconds.to_i32()
+    if o.negative { -total } else { total }
+}
+
+/// Format `o` in RFC 5545 format (`+0200`, `-0500`, or `+011212` when `seconds != 0`).
+pub fn UtcOffset.to_ics(o: UtcOffset) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64)
+    buf.push_byte(if o.negative { 45u8 } else { 43u8 })
+    push_pad2(mut buf, o.hours)
+    push_pad2(mut buf, o.minutes)
+    if o.seconds != 0u8 {
+        push_pad2(mut buf, o.seconds)
+    }
+    buf.into_str_lossy()
+}
+
+/// Format `o` in ISO 8601 extended format (`+02:00`, `-05:00`, or `+01:12:12`).
+pub fn UtcOffset.to_iso(o: UtcOffset) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+    buf.push_byte(if o.negative { 45u8 } else { 43u8 })
+    push_pad2(mut buf, o.hours)
+    buf.push_byte(58u8)
+    push_pad2(mut buf, o.minutes)
+    if o.seconds != 0u8 {
+        buf.push_byte(58u8)
+        push_pad2(mut buf, o.seconds)
+    }
+    buf.into_str_lossy()
+}
+
+/// Time-zone semantics attached to a `DateTime`.
+@derive(Eq, Show)
+pub enum DateTimeZone {
+    /// Floating local time (no `Z`, no `TZID`, no offset).
+    Floating,
+    /// UTC time (`Z` suffix).
+    Utc,
+    /// Named time zone carried by the `TZID` property parameter.
+    Tzid(str),
+    /// Fixed UTC offset (used in vCard / ISO 8601 timestamps).
+    Offset(UtcOffset),
+}
+
+/// RFC 5545 `DATE-TIME` (floating, UTC, TZID-referenced, or fixed-offset).
+@derive(Eq, Show)
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub tz: DateTimeZone,
+}
+
+/// Construct a UTC `DateTime`.
+pub fn DateTime.utc(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime {
+    DateTime { year, month, day, hour, minute, second, tz: .Utc }
+}
+
+/// Construct a floating local `DateTime`.
+pub fn DateTime.floating(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime {
+    DateTime { year, month, day, hour, minute, second, tz: .Floating }
+}
+
+/// Construct a `DateTime` associated with a `TZID`.
+pub fn DateTime.with_tzid(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    tzid: str,
+) -> DateTime {
+    DateTime { year, month, day, hour, minute, second, tz: .Tzid(tzid.clone()) }
+}
+
+/// Construct a `DateTime` with an explicit UTC offset.
+pub fn DateTime.with_offset(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    offset: UtcOffset,
+) -> DateTime {
+    DateTime { year, month, day, hour, minute, second, tz: .Offset(offset) }
+}
+
+/// Parse an RFC 5545 (`YYYYMMDDTHHMMSS[Z]`) or ISO 8601 (`YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]`)
+/// date-time from bytes, applying `tzid` if no explicit `Z` or offset suffix is present.
+pub fn DateTime.parse_bytes(bytes: [u8], tzid: Option<str>) -> DateTime fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let n: u64 = s.len()
+    let year: u16 = 0u16
+    let month: u8 = 0u8
+    let day: u8 = 0u8
+    let hour: u8 = 0u8
+    let minute: u8 = 0u8
+    let second: u8 = 0u8
+    let tail_at: u64 = 0u64
+
+    if n >= 15u64 && (s[8u64] == 84u8 || s[8u64] == 116u8) {
+        // Basic RFC 5545 format: YYYYMMDDTHHMMSS[...]
+        let y_opt: Option<u16> = parse_u16_4(s, 0u64)
+        let mo_opt: Option<u8> = parse_u8_2(s, 4u64)
+        let d_opt: Option<u8> = parse_u8_2(s, 6u64)
+        let h_opt: Option<u8> = parse_u8_2(s, 9u64)
+        let mi_opt: Option<u8> = parse_u8_2(s, 11u64)
+        let se_opt: Option<u8> = parse_u8_2(s, 13u64)
+        match (y_opt, mo_opt, d_opt, h_opt, mi_opt, se_opt) {
+            (.Some(y), .Some(mo), .Some(d), .Some(h), .Some(mi), .Some(se)) => {
+                year = y
+                month = mo
+                day = d
+                hour = h
+                minute = mi
+                second = se
+                tail_at = 15u64
+            },
+            _ => fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-TIME", detail: bytes_to_str_lossy(s) },
+        }
+    } else if n >= 19u64 && s[4u64] == 45u8 && s[7u64] == 45u8 && (s[10u64] == 84u8 || s[10u64] == 116u8) && s[13u64] == 58u8 && s[16u64] == 58u8 {
+        // Extended ISO 8601 format: YYYY-MM-DDTHH:MM:SS[...]
+        let y_opt: Option<u16> = parse_u16_4(s, 0u64)
+        let mo_opt: Option<u8> = parse_u8_2(s, 5u64)
+        let d_opt: Option<u8> = parse_u8_2(s, 8u64)
+        let h_opt: Option<u8> = parse_u8_2(s, 11u64)
+        let mi_opt: Option<u8> = parse_u8_2(s, 14u64)
+        let se_opt: Option<u8> = parse_u8_2(s, 17u64)
+        match (y_opt, mo_opt, d_opt, h_opt, mi_opt, se_opt) {
+            (.Some(y), .Some(mo), .Some(d), .Some(h), .Some(mi), .Some(se)) => {
+                year = y
+                month = mo
+                day = d
+                hour = h
+                minute = mi
+                second = se
+                tail_at = 19u64
+            },
+            _ => fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-TIME", detail: bytes_to_str_lossy(s) },
+        }
+    } else {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-TIME", detail: bytes_to_str_lossy(s) }
+    }
+
+    if !is_valid_date(year, month, day) || !is_valid_time(hour, minute, second) {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-TIME", detail: bytes_to_str_lossy(s) }
+    }
+
+    let tail: [u8] = s[tail_at..n]
+    let tz: DateTimeZone = if tail.len() == 0u64 {
+        match tzid {
+            .Some(id) => .Tzid(id.clone()),
+            .None => .Floating,
+        }
+    } else if tail.len() == 1u64 && (tail[0u64] == 90u8 || tail[0u64] == 122u8) {
+        .Utc
+    } else {
+        let off: UtcOffset = UtcOffset.parse_bytes(tail)?
+        .Offset(off)
+    }
+
+    DateTime { year, month, day, hour, minute, second, tz }
+}
+
+/// Parse an RFC 5545 or ISO 8601 `DateTime` from `str`.
+pub fn DateTime.parse(s: str) -> DateTime fails { ParseError } {
+    let b: [u8] = s
+    DateTime.parse_bytes(b, .None)?
+}
+
+/// Return the optional `TZID` name if this `DateTime` uses a named time zone.
+pub fn DateTime.tzid(dt: DateTime) -> Option<str> {
+    match dt.tz {
+        .Tzid(ref_tz) => .Some(ref_tz.clone()),
+        _ => .None,
+    }
+}
+
+/// Serialize `dt` in RFC 5545 value form (`YYYYMMDDTHHMMSS[Z|±HHMM]`; `TZID` is emitted separately
+/// as a property parameter).
+pub fn DateTime.to_ics(dt: DateTime) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(22u64)
+    push_pad4(mut buf, dt.year)
+    push_pad2(mut buf, dt.month)
+    push_pad2(mut buf, dt.day)
+    buf.push_byte(84u8)
+    push_pad2(mut buf, dt.hour)
+    push_pad2(mut buf, dt.minute)
+    push_pad2(mut buf, dt.second)
+    match dt.tz {
+        .Utc => buf.push_byte(90u8),
+        .Offset(off) => buf.push_str(off.to_ics()),
+        .Floating | .Tzid(_) => (),
+    }
+    buf.into_str_lossy()
+}
+
+/// Serialize `dt` in ISO 8601 extended format (`YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]`).
+pub fn DateTime.to_iso(dt: DateTime) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+    push_pad4(mut buf, dt.year)
+    buf.push_byte(45u8)
+    push_pad2(mut buf, dt.month)
+    buf.push_byte(45u8)
+    push_pad2(mut buf, dt.day)
+    buf.push_byte(84u8)
+    push_pad2(mut buf, dt.hour)
+    buf.push_byte(58u8)
+    push_pad2(mut buf, dt.minute)
+    buf.push_byte(58u8)
+    push_pad2(mut buf, dt.second)
+    match dt.tz {
+        .Utc => buf.push_byte(90u8),
+        .Offset(off) => buf.push_str(off.to_iso()),
+        .Floating | .Tzid(_) => (),
+    }
+    buf.into_str_lossy()
+}
+
+/// Either a date-only (`VALUE=DATE`) or full `DATE-TIME` value.
+@derive(Eq, Show)
+pub enum DateOrDateTime {
+    Date(Date),
+    DateTime(DateTime),
+}
+
+/// Parse a `Date` or `DateTime` from bytes (using `force_date` when `VALUE=DATE` is specified).
+pub fn DateOrDateTime.parse_bytes(
+    bytes: [u8],
+    tzid: Option<str>,
+    force_date: bool,
+) -> DateOrDateTime fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if force_date || s.len() == 8u64 || (s.len() == 10u64 && s[4u64] == 45u8 && s[7u64] == 45u8) {
+        .Date(Date.parse_bytes(s)?)
+    } else {
+        .DateTime(DateTime.parse_bytes(s, tzid)?)
+    }
+}
+
+/// Serialize `v` in RFC 5545 format.
+pub fn DateOrDateTime.to_ics(v: DateOrDateTime) -> str {
+    match v {
+        .Date(d) => d.to_ics(),
+        .DateTime(dt) => dt.to_ics(),
+    }
+}
+
+/// Serialize `v` in ISO 8601 extended format.
+pub fn DateOrDateTime.to_iso(v: DateOrDateTime) -> str {
+    match v {
+        .Date(d) => d.to_iso(),
+        .DateTime(dt) => dt.to_iso(),
+    }
+}
+
+/// Return the optional `TZID` if `v` is a `DateTime` with a named time zone.
+pub fn DateOrDateTime.tzid(v: DateOrDateTime) -> Option<str> {
+    match v {
+        .Date(_) => .None,
+        .DateTime(dt) => dt.tzid(),
+    }
+}
+
+/// Partial / reduced-precision / truncated date-and-or-time for vCard 3.0 & 4.0 (`BDAY`,
+/// `ANNIVERSARY`, `REV`). Supports `--0203`, `1996-04`, `20090808T1430-0500`, `19951031T222710Z`,
+/// `1953-10-15T23:10:00Z`, `1987-09-27T08:30:00-06:00`, etc.
+@derive(Copy, Eq, Show)
+pub struct PartialDateTime {
+    pub year: Option<u16> = .None,
+    pub month: Option<u8> = .None,
+    pub day: Option<u8> = .None,
+    pub hour: Option<u8> = .None,
+    pub minute: Option<u8> = .None,
+    pub second: Option<u8> = .None,
+    pub offset: Option<UtcOffset> = .None,
+    pub is_utc: bool = false,
+}
+
+/// Parse the time portion (`HH[MM[SS]][Z|±HH[MM]]` or extended `HH:MM[:SS]...`) into `out`.
+priv fn parse_partial_time(s: [u8], mut out: PartialDateTime) -> bool {
+    if s.len() == 0u64 { return false }
+    // Locate optional timezone suffix ('Z'/'z'/'+'/'-') after time digits.
+    let tz_at: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s[i]
+        if b == 90u8 || b == 122u8 || b == 43u8 {
+            tz_at = i
+            break
+        }
+        // '-' can be a truncated time indicator at index 0/1 or a negative UTC offset after digits.
+        if b == 45u8 && i >= 2u64 {
+            tz_at = i
+            break
+        }
+        i += 1u64
+    }
+
+    let tpart: [u8] = s[0u64..tz_at]
+    let tn: u64 = tpart.len()
+    if tn == 0u64 { return false }
+
+    if tn == 2u64 {
+        let .Some(h) = parse_u8_2(tpart, 0u64) else { return false }
+        if h > 23u8 { return false }
+        out.hour = .Some(h)
+    } else if tn == 4u64 {
+        let .Some(h) = parse_u8_2(tpart, 0u64) else { return false }
+        let .Some(mi) = parse_u8_2(tpart, 2u64) else { return false }
+        if h > 23u8 || mi > 59u8 { return false }
+        out.hour = .Some(h)
+        out.minute = .Some(mi)
+    } else if tn == 5u64 && tpart[2u64] == 58u8 {
+        let .Some(h) = parse_u8_2(tpart, 0u64) else { return false }
+        let .Some(mi) = parse_u8_2(tpart, 3u64) else { return false }
+        if h > 23u8 || mi > 59u8 { return false }
+        out.hour = .Some(h)
+        out.minute = .Some(mi)
+    } else if tn == 6u64 {
+        let .Some(h) = parse_u8_2(tpart, 0u64) else { return false }
+        let .Some(mi) = parse_u8_2(tpart, 2u64) else { return false }
+        let .Some(se) = parse_u8_2(tpart, 4u64) else { return false }
+        if !is_valid_time(h, mi, se) { return false }
+        out.hour = .Some(h)
+        out.minute = .Some(mi)
+        out.second = .Some(se)
+    } else if tn == 8u64 && tpart[2u64] == 58u8 && tpart[5u64] == 58u8 {
+        let .Some(h) = parse_u8_2(tpart, 0u64) else { return false }
+        let .Some(mi) = parse_u8_2(tpart, 3u64) else { return false }
+        let .Some(se) = parse_u8_2(tpart, 6u64) else { return false }
+        if !is_valid_time(h, mi, se) { return false }
+        out.hour = .Some(h)
+        out.minute = .Some(mi)
+        out.second = .Some(se)
+    } else if tn == 3u64 && tpart[0u64] == 45u8 {
+        let .Some(mi) = parse_u8_2(tpart, 1u64) else { return false }
+        if mi > 59u8 { return false }
+        out.minute = .Some(mi)
+    } else if tn == 4u64 && tpart[0u64] == 45u8 && tpart[1u64] == 45u8 {
+        let .Some(se) = parse_u8_2(tpart, 2u64) else { return false }
+        if se > 60u8 { return false }
+        out.second = .Some(se)
+    } else if tn == 5u64 && tpart[0u64] == 45u8 {
+        let .Some(mi) = parse_u8_2(tpart, 1u64) else { return false }
+        let .Some(se) = parse_u8_2(tpart, 3u64) else { return false }
+        if mi > 59u8 || se > 60u8 { return false }
+        out.minute = .Some(mi)
+        out.second = .Some(se)
+    } else {
+        return false
+    }
+
+    if tz_at < s.len() {
+        let tz: [u8] = s[tz_at..s.len()]
+        if tz.len() == 1u64 && (tz[0u64] == 90u8 || tz[0u64] == 122u8) {
+            out.is_utc = true
+        } else {
+            let parsed_off: Result<UtcOffset, ParseError> = try UtcOffset.parse_bytes(tz)
+            match parsed_off {
+                .Ok(off) => { out.offset = .Some(off) },
+                .Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Parse a vCard 3.0/4.0 date, time, date-time, or timestamp into a `PartialDateTime`.
+pub fn PartialDateTime.parse_bytes(bytes: [u8]) -> PartialDateTime fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: "" }
+    }
+    let out: PartialDateTime = PartialDateTime {}
+
+    // Split on 'T' / 't' if present.
+    let t_pos: u64 = n
+    for i in 0u64..n {
+        if s[i] == 84u8 || s[i] == 116u8 {
+            t_pos = i
+            break
+        }
+    }
+
+    let dpart: [u8] = s[0u64..t_pos]
+    let dn: u64 = dpart.len()
+    if dn > 0u64 {
+        if dn == 8u64 {
+            let .Some(y) = parse_u16_4(dpart, 0u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(mo) = parse_u8_2(dpart, 4u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(da) = parse_u8_2(dpart, 6u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if !is_valid_date(y, mo, da) {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.year = .Some(y)
+            out.month = .Some(mo)
+            out.day = .Some(da)
+        } else if dn == 10u64 && dpart[4u64] == 45u8 && dpart[7u64] == 45u8 {
+            let .Some(y) = parse_u16_4(dpart, 0u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(mo) = parse_u8_2(dpart, 5u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(da) = parse_u8_2(dpart, 8u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if !is_valid_date(y, mo, da) {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.year = .Some(y)
+            out.month = .Some(mo)
+            out.day = .Some(da)
+        } else if dn == 7u64 && dpart[4u64] == 45u8 {
+            // YYYY-MM
+            let .Some(y) = parse_u16_4(dpart, 0u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(mo) = parse_u8_2(dpart, 5u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if mo < 1u8 || mo > 12u8 {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.year = .Some(y)
+            out.month = .Some(mo)
+        } else if dn == 4u64 && dpart[0u64] == 45u8 && dpart[1u64] == 45u8 {
+            // --MM
+            let .Some(mo) = parse_u8_2(dpart, 2u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if mo < 1u8 || mo > 12u8 {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.month = .Some(mo)
+        } else if dn == 4u64 {
+            // YYYY
+            let .Some(y) = parse_u16_4(dpart, 0u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.year = .Some(y)
+        } else if dn == 6u64 && dpart[0u64] == 45u8 && dpart[1u64] == 45u8 {
+            // --MMDD
+            let .Some(mo) = parse_u8_2(dpart, 2u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(da) = parse_u8_2(dpart, 4u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if mo < 1u8 || mo > 12u8 || da < 1u8 || da > 31u8 {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.month = .Some(mo)
+            out.day = .Some(da)
+        } else if dn == 7u64 && dpart[0u64] == 45u8 && dpart[1u64] == 45u8 && dpart[4u64] == 45u8 {
+            // --MM-DD
+            let .Some(mo) = parse_u8_2(dpart, 2u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            let .Some(da) = parse_u8_2(dpart, 5u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if mo < 1u8 || mo > 12u8 || da < 1u8 || da > 31u8 {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.month = .Some(mo)
+            out.day = .Some(da)
+        } else if dn == 5u64 && dpart[0u64] == 45u8 && dpart[1u64] == 45u8 && dpart[2u64] == 45u8 {
+            // ---DD
+            let .Some(da) = parse_u8_2(dpart, 3u64) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            if da < 1u8 || da > 31u8 {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+            }
+            out.day = .Some(da)
+        } else {
+            fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+        }
+    }
+
+    if t_pos < n {
+        if !parse_partial_time(s[t_pos + 1u64..n], mut out) {
+            fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+        }
+    } else if dn == 0u64 {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DATE-AND-OR-TIME", detail: bytes_to_str_lossy(s) }
+    }
+
+    out
+}
+
+/// Parse a `PartialDateTime` from `str`.
+pub fn PartialDateTime.parse(s: str) -> PartialDateTime fails { ParseError } {
+    let b: [u8] = s
+    PartialDateTime.parse_bytes(b)?
+}
+
+/// Serialize `p` in RFC 6350 vCard 4.0 basic format.
+pub fn PartialDateTime.to_vcard_4(p: PartialDateTime) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    match (p.year, p.month, p.day) {
+        (.Some(y), .Some(m), .Some(d)) => {
+            push_pad4(mut buf, y)
+            push_pad2(mut buf, m)
+            push_pad2(mut buf, d)
+        },
+        (.Some(y), .Some(m), .None) => {
+            push_pad4(mut buf, y)
+            buf.push_byte(45u8)
+            push_pad2(mut buf, m)
+        },
+        (.Some(y), .None, .None) => {
+            push_pad4(mut buf, y)
+        },
+        (.None, .Some(m), .Some(d)) => {
+            buf.push_str("--")
+            push_pad2(mut buf, m)
+            push_pad2(mut buf, d)
+        },
+        (.None, .Some(m), .None) => {
+            buf.push_str("--")
+            push_pad2(mut buf, m)
+        },
+        (.None, .None, .Some(d)) => {
+            buf.push_str("---")
+            push_pad2(mut buf, d)
+        },
+        _ => (),
+    }
+    if p.hour.is_some() || p.minute.is_some() || p.second.is_some() {
+        buf.push_byte(84u8)
+        match (p.hour, p.minute, p.second) {
+            (.Some(h), .Some(m), .Some(se)) => {
+                push_pad2(mut buf, h)
+                push_pad2(mut buf, m)
+                push_pad2(mut buf, se)
+            },
+            (.Some(h), .Some(m), .None) => {
+                push_pad2(mut buf, h)
+                push_pad2(mut buf, m)
+            },
+            (.Some(h), .None, .None) => {
+                push_pad2(mut buf, h)
+            },
+            (.None, .Some(m), .Some(se)) => {
+                buf.push_byte(45u8)
+                push_pad2(mut buf, m)
+                push_pad2(mut buf, se)
+            },
+            (.None, .Some(m), .None) => {
+                buf.push_byte(45u8)
+                push_pad2(mut buf, m)
+            },
+            (.None, .None, .Some(se)) => {
+                buf.push_str("--")
+                push_pad2(mut buf, se)
+            },
+            _ => (),
+        }
+        if p.is_utc {
+            buf.push_byte(90u8)
+        } else if p.offset is .Some(off) {
+            buf.push_str(off.to_ics())
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Serialize `p` in ISO 8601 extended format (used by vCard 3.0 and JSON output).
+pub fn PartialDateTime.to_iso(p: PartialDateTime) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+    match (p.year, p.month, p.day) {
+        (.Some(y), .Some(m), .Some(d)) => {
+            push_pad4(mut buf, y)
+            buf.push_byte(45u8)
+            push_pad2(mut buf, m)
+            buf.push_byte(45u8)
+            push_pad2(mut buf, d)
+        },
+        (.Some(y), .Some(m), .None) => {
+            push_pad4(mut buf, y)
+            buf.push_byte(45u8)
+            push_pad2(mut buf, m)
+        },
+        (.Some(y), .None, .None) => {
+            push_pad4(mut buf, y)
+        },
+        (.None, .Some(m), .Some(d)) => {
+            buf.push_str("--")
+            push_pad2(mut buf, m)
+            buf.push_byte(45u8)
+            push_pad2(mut buf, d)
+        },
+        (.None, .Some(m), .None) => {
+            buf.push_str("--")
+            push_pad2(mut buf, m)
+        },
+        (.None, .None, .Some(d)) => {
+            buf.push_str("---")
+            push_pad2(mut buf, d)
+        },
+        _ => (),
+    }
+    if p.hour.is_some() || p.minute.is_some() || p.second.is_some() {
+        buf.push_byte(84u8)
+        match (p.hour, p.minute, p.second) {
+            (.Some(h), .Some(m), .Some(se)) => {
+                push_pad2(mut buf, h)
+                buf.push_byte(58u8)
+                push_pad2(mut buf, m)
+                buf.push_byte(58u8)
+                push_pad2(mut buf, se)
+            },
+            (.Some(h), .Some(m), .None) => {
+                push_pad2(mut buf, h)
+                buf.push_byte(58u8)
+                push_pad2(mut buf, m)
+            },
+            (.Some(h), .None, .None) => {
+                push_pad2(mut buf, h)
+            },
+            (.None, .Some(m), .Some(se)) => {
+                buf.push_byte(45u8)
+                push_pad2(mut buf, m)
+                buf.push_byte(58u8)
+                push_pad2(mut buf, se)
+            },
+            (.None, .Some(m), .None) => {
+                buf.push_byte(45u8)
+                push_pad2(mut buf, m)
+            },
+            (.None, .None, .Some(se)) => {
+                buf.push_str("--")
+                push_pad2(mut buf, se)
+            },
+            _ => (),
+        }
+        if p.is_utc {
+            buf.push_byte(90u8)
+        } else if p.offset is .Some(off) {
+            buf.push_str(off.to_iso())
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// RFC 5545 `DURATION` (`[+-]P(nW | [nD][T[nH][nM][nS]])`).
+@derive(Copy, Eq, Show)
+pub struct Duration {
+    pub negative: bool = false,
+    pub weeks: u32 = 0u32,
+    pub days: u32 = 0u32,
+    pub hours: u32 = 0u32,
+    pub minutes: u32 = 0u32,
+    pub seconds: u32 = 0u32,
+}
+
+/// Zero duration (`PT0S`).
+pub fn Duration.zero() -> Duration { Duration {} }
+
+/// Duration of `n` weeks.
+pub fn Duration.weeks(n: u32) -> Duration { Duration { weeks: n } }
+
+/// Duration of `n` days.
+pub fn Duration.days(n: u32) -> Duration { Duration { days: n } }
+
+/// Duration of `n` hours.
+pub fn Duration.hours(n: u32) -> Duration { Duration { hours: n } }
+
+/// Duration of `n` minutes.
+pub fn Duration.minutes(n: u32) -> Duration { Duration { minutes: n } }
+
+/// Duration of `n` seconds.
+pub fn Duration.seconds(n: u32) -> Duration { Duration { seconds: n } }
+
+/// Return `d` with its sign flipped.
+pub fn Duration.negated(d: Duration) -> Duration {
+    Duration { negative: !d.negative, ..d }
+}
+
+/// Parse an RFC 5545 duration from bytes (`±P[nW|nD][T[nH][nM][nS]]`).
+pub fn Duration.parse_bytes(bytes: [u8]) -> Duration fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let n: u64 = s.len()
+    if n < 3u64 {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+    }
+    let i: u64 = 0u64
+    let negative: bool = false
+    if s[0u64] == 45u8 {
+        negative = true
+        i = 1u64
+    } else if s[0u64] == 43u8 {
+        i = 1u64
+    }
+    if i >= n || (s[i] != 80u8 && s[i] != 112u8) {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+    }
+    i += 1u64
+
+    let dur: Duration = Duration { negative }
+    let in_time: bool = false
+    let saw_component: bool = false
+    let saw_digits: bool = false
+    let acc: u64 = 0u64
+
+    while i < n {
+        let b: u8 = s[i]
+        let d: u8 = DIGIT_VAL[b.to_u64()]
+        if d <= 9u8 {
+            if acc > 429496729u64 {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: "duration overflow" }
+            }
+            acc = acc * 10u64 + d.to_u64()
+            if acc > std.u32.MAX.to_u64() {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: "duration overflow" }
+            }
+            saw_digits = true
+        } else if b == 84u8 || b == 116u8 {
+            if in_time || saw_digits {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            in_time = true
+        } else if b == 87u8 || b == 119u8 {
+            if !saw_digits || in_time {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            dur.weeks = acc.to_u32()
+            acc = 0u64
+            saw_digits = false
+            saw_component = true
+        } else if b == 68u8 || b == 100u8 {
+            if !saw_digits || in_time {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            dur.days = acc.to_u32()
+            acc = 0u64
+            saw_digits = false
+            saw_component = true
+        } else if b == 72u8 || b == 104u8 {
+            if !saw_digits || !in_time {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            dur.hours = acc.to_u32()
+            acc = 0u64
+            saw_digits = false
+            saw_component = true
+        } else if b == 77u8 || b == 109u8 {
+            if !saw_digits || !in_time {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            dur.minutes = acc.to_u32()
+            acc = 0u64
+            saw_digits = false
+            saw_component = true
+        } else if b == 83u8 || b == 115u8 {
+            if !saw_digits || !in_time {
+                fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+            }
+            dur.seconds = acc.to_u32()
+            acc = 0u64
+            saw_digits = false
+            saw_component = true
+        } else {
+            fail ParseError.InvalidValue { offset: i, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+        }
+        i += 1u64
+    }
+
+    if !saw_component || saw_digits {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "DURATION", detail: bytes_to_str_lossy(s) }
+    }
+    dur
+}
+
+/// Parse an RFC 5545 `Duration` from `str`.
+pub fn Duration.parse(s: str) -> Duration fails { ParseError } {
+    let b: [u8] = s
+    Duration.parse_bytes(b)?
+}
+
+/// Total signed length of `d` in seconds.
+pub fn Duration.to_seconds(d: Duration) -> i64 {
+    let total: i64 = d.weeks.to_i64() * 604800i64
+        + d.days.to_i64() * 86400i64
+        + d.hours.to_i64() * 3600i64
+        + d.minutes.to_i64() * 60i64
+        + d.seconds.to_i64()
+    if d.negative { -total } else { total }
+}
+
+/// Serialize `d` in canonical RFC 5545 duration format (e.g. `-PT15M`, `P1W`, `P2DT3H`, `PT0S`).
+pub fn Duration.to_ics(d: Duration) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    let is_zero: bool = d.weeks == 0u32 && d.days == 0u32 && d.hours == 0u32 && d.minutes == 0u32 && d.seconds == 0u32
+    if is_zero {
+        return "PT0S"
+    }
+    if d.negative {
+        buf.push_byte(45u8)
+    }
+    buf.push_byte(80u8)
+    let has_time: bool = d.hours != 0u32 || d.minutes != 0u32 || d.seconds != 0u32
+    if d.weeks != 0u32 && d.days == 0u32 && !has_time {
+        buf.push_u64(d.weeks.to_u64())
+        buf.push_byte(87u8)
+        return buf.into_str_lossy()
+    }
+    let total_days: u64 = d.weeks.to_u64() * 7u64 + d.days.to_u64()
+    if total_days != 0u64 {
+        buf.push_u64(total_days)
+        buf.push_byte(68u8)
+    }
+    if has_time {
+        buf.push_byte(84u8)
+        if d.hours != 0u32 {
+            buf.push_u64(d.hours.to_u64())
+            buf.push_byte(72u8)
+        }
+        if d.minutes != 0u32 {
+            buf.push_u64(d.minutes.to_u64())
+            buf.push_byte(77u8)
+        }
+        if d.seconds != 0u32 {
+            buf.push_u64(d.seconds.to_u64())
+            buf.push_byte(83u8)
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// RFC 5545 `PERIOD` (`date-time "/" date-time` or `date-time "/" dur-value`).
+@derive(Eq, Show)
+pub enum Period {
+    Range { pub start: DateTime, pub end: DateTime },
+    Duration { pub start: DateTime, pub duration: Duration },
+}
+
+/// Parse an RFC 5545 `Period` from bytes.
+pub fn Period.parse_bytes(bytes: [u8]) -> Period fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let slash: u64 = s.len()
+    for i in 0u64..s.len() {
+        if s[i] == 47u8 {
+            slash = i
+            break
+        }
+    }
+    if slash == 0u64 || slash + 1u64 >= s.len() {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "PERIOD", detail: bytes_to_str_lossy(s) }
+    }
+    let start: DateTime = DateTime.parse_bytes(s[0u64..slash], .None)?
+    let rhs: [u8] = trim_ascii_bytes(s[slash + 1u64..s.len()])
+    if rhs.len() > 0u64 && (rhs[0u64] == 80u8 || rhs[0u64] == 112u8 || rhs[0u64] == 43u8 || rhs[0u64] == 45u8) {
+        let dur: Duration = Duration.parse_bytes(rhs)?
+        .Duration { start, duration: dur }
+    } else {
+        let end: DateTime = DateTime.parse_bytes(rhs, .None)?
+        .Range { start, end }
+    }
+}
+
+/// Parse an RFC 5545 `Period` from `str`.
+pub fn Period.parse(s: str) -> Period fails { ParseError } {
+    let b: [u8] = s
+    Period.parse_bytes(b)?
+}
+
+/// Serialize `p` in RFC 5545 `start/end` or `start/duration` format.
+pub fn Period.to_ics(p: Period) -> str {
+    match p {
+        .Range { start, end } => "${start.to_ics()}/${end.to_ics()}",
+        .Duration { start, duration } => "${start.to_ics()}/${duration.to_ics()}",
+    }
+}
+
+/// Geographic coordinates (`GEO` in iCalendar `lat;lon`, vCard 3.0 `lat;lon`, vCard 4.0 `geo:lat,lon`).
+@derive(Copy, Eq, Show)
+pub struct Geo {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// Construct a `Geo` coordinate pair.
+pub fn Geo.new(latitude: f64, longitude: f64) -> Geo {
+    Geo { latitude, longitude }
+}
+
+/// Parse an `f64` from trimmed ASCII bytes.
+priv fn parse_f64_bytes(bytes: [u8]) -> Option<f64> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if s.len() == 0u64 { return .None }
+    let text: str = try { std.text.from_utf8_slice(s)? } catch { std.Malformed { .. } => return .None }
+    let parsed: Result<f64, std.Malformed> = try std.num.parse_f64(text)
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Parse an iCalendar / vCard 3.0 `GEO` value (`lat;lon`).
+pub fn Geo.parse_ical_bytes(bytes: [u8]) -> Geo fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let semi: u64 = s.len()
+    for i in 0u64..s.len() {
+        if s[i] == 59u8 {
+            semi = i
+            break
+        }
+    }
+    if semi == 0u64 || semi + 1u64 >= s.len() {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+    }
+    let .Some(lat) = parse_f64_bytes(s[0u64..semi]) else {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+    }
+    let .Some(lon) = parse_f64_bytes(s[semi + 1u64..s.len()]) else {
+        fail ParseError.InvalidValue { offset: semi + 1u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+    }
+    Geo { latitude: lat, longitude: lon }
+}
+
+/// Parse a vCard 4.0 (`geo:lat,lon` / `geo:lat\,lon`) or vCard 3.0 (`lat;lon`) `GEO` value.
+pub fn Geo.parse_vcard_bytes(bytes: [u8]) -> Geo fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if starts_with_ascii_ci(s, "geo:") {
+        let rest: [u8] = s[4u64..s.len()]
+        // Ignore optional RFC 5870 parameters after ';' (e.g. `;u=10`).
+        let end: u64 = rest.len()
+        for i in 0u64..rest.len() {
+            if rest[i] == 59u8 {
+                end = i
+                break
+            }
+        }
+        let coords: [u8] = rest[0u64..end]
+        let comma: u64 = coords.len()
+        for i in 0u64..coords.len() {
+            if coords[i] == 44u8 {
+                comma = i
+                break
+            }
+        }
+        if comma == 0u64 || comma + 1u64 >= coords.len() {
+            fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+        }
+        // Tolerate RFC 6350 escaped comma `\,` before the comma (as in some vCard 4.0 samples).
+        let lat_end: u64 = if coords[comma - 1u64] == 92u8 { comma - 1u64 } else { comma }
+        let .Some(lat) = parse_f64_bytes(coords[0u64..lat_end]) else {
+            fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+        }
+        // Skip optional altitude after second comma if present.
+        let lon_slice: [u8] = coords[comma + 1u64..coords.len()]
+        let lon_end: u64 = lon_slice.len()
+        for i in 0u64..lon_slice.len() {
+            if lon_slice[i] == 44u8 {
+                lon_end = i
+                break
+            }
+        }
+        let .Some(lon) = parse_f64_bytes(lon_slice[0u64..lon_end]) else {
+            fail ParseError.InvalidValue { offset: comma + 1u64, line: 0u64, kind: "GEO", detail: bytes_to_str_lossy(s) }
+        }
+        return Geo { latitude: lat, longitude: lon }
+    }
+    Geo.parse_ical_bytes(s)?
+}
+
+/// Format an `f64` cleanly using shortest roundtrip representation.
+priv fn fmt_f64(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+/// Format `g` for iCalendar / vCard 3.0 (`lat;lon`).
+pub fn Geo.to_ical(g: Geo) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, g.latitude)
+    s.push_byte(59u8)
+    std.text.push_f64_shortest(mut s, g.longitude)
+    s
+}
+
+/// Format `g` for vCard 4.0 (`geo:lat,lon`).
+pub fn Geo.to_vcard_4(g: Geo) -> str {
+    let s: str = "geo:"
+    std.text.push_f64_shortest(mut s, g.latitude)
+    s.push_byte(44u8)
+    std.text.push_f64_shortest(mut s, g.longitude)
+    s
+}
+
+/// Binary payload backed by Base64 (`std.enc`) for RFC 5545 `BINARY` / `ATTACH` and vCard
+/// `PHOTO`/`KEY`/`LOGO`/`SOUND`.
+@derive(Eq, Show)
+pub struct Binary {
+    pub bytes: Vec<u8>,
+}
+
+/// Construct a `Binary` from raw bytes.
+pub fn Binary.new(move bytes: Vec<u8>) -> Binary {
+    Binary { bytes }
+}
+
+/// Decode Base64 bytes (tolerating embedded ASCII whitespace) via `std.enc`.
+pub fn Binary.from_base64_bytes(bytes: [u8]) -> Binary fails { ParseError } {
+    let has_ws: bool = for i in 0u64..bytes.len() {
+        let f: u8 = CHAR_CLASS[bytes[i].to_u64()]
+        if (f & (CF_WS | CF_EOL)) != 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    let decoded: Vec<u8> = if !has_ws {
+        try {
+            std.enc.base64_decode_vec_with(bytes, .Standard, .Lenient)?
+        } catch {
+            std.Malformed { at } => fail ParseError.InvalidValue {
+                offset: at,
+                line: 0u64,
+                kind: "BINARY",
+                detail: "invalid base64 at byte ${at}",
+            }
+        }
+    } else {
+        let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            let b: u8 = bytes[i]
+            if (CHAR_CLASS[b.to_u64()] & (CF_WS | CF_EOL)) == 0u8 {
+                clean.push_byte(b)
+            }
+        }
+        try {
+            std.enc.base64_decode_vec_with(clean.view_of(), .Standard, .Lenient)?
+        } catch {
+            std.Malformed { at } => fail ParseError.InvalidValue {
+                offset: at,
+                line: 0u64,
+                kind: "BINARY",
+                detail: "invalid base64 at byte ${at}",
+            }
+        }
+    }
+    Binary { bytes: decoded }
+}
+
+/// Decode a Base64 string into `Binary`.
+pub fn Binary.from_base64(s: str) -> Binary fails { ParseError } {
+    let b: [u8] = s
+    Binary.from_base64_bytes(b)?
+}
+
+/// Encode `bin` as standard padded RFC 4648 Base64 via `std.enc`.
+pub fn Binary.to_base64(bin: Binary) -> str {
+    std.enc.base64_str(bin.bytes.view_of(), .Standard)
+}
+
+/// Parsed RFC 2397 `data:[<mediatype>][;base64],<data>` URI payload.
+@derive(Eq, Show)
+pub struct DataUri {
+    pub media_type: Option<str>,
+    pub data: Binary,
+}
+
+/// Attempt to parse an RFC 2397 `data:` URI from bytes. Returns `.None` if `bytes` does not
+/// start with `data:` or cannot be decoded.
+pub fn DataUri.parse_bytes(bytes: [u8]) -> Option<DataUri> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if !starts_with_ascii_ci(s, "data:") { return .None }
+    let rest: [u8] = s[5u64..s.len()]
+    let comma: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        if rest[i] == 44u8 {
+            comma = i
+            break
+        }
+    }
+    if comma >= rest.len() { return .None }
+    let meta: [u8] = rest[0u64..comma]
+    let payload: [u8] = rest[comma + 1u64..rest.len()]
+
+    let is_b64: bool = false
+    let media_end: u64 = meta.len()
+    if meta.len() >= 7u64 && eq_ascii_ci_str(meta[meta.len() - 7u64..meta.len()], ";base64") {
+        is_b64 = true
+        media_end = meta.len() - 7u64
+    } else if eq_ascii_ci_str(meta, "base64") {
+        is_b64 = true
+        media_end = 0u64
+    }
+    let media_type: Option<str> = if media_end > 0u64 {
+        .Some(bytes_to_str_lossy(meta[0u64..media_end]))
+    } else {
+        .None
+    }
+
+    if is_b64 {
+        let parsed: Result<Binary, ParseError> = try Binary.from_base64_bytes(payload)
+        match parsed {
+            .Ok(bin) => .Some(DataUri { media_type, data: bin }),
+            .Err(_) => .None,
+        }
+    } else {
+        // Percent-decoded raw bytes
+        let out: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+        let i: u64 = 0u64
+        while i < payload.len() {
+            if payload[i] == 37u8 && i + 2u64 < payload.len() {
+                let hi: Option<u8> = std.enc.hex_nibble(payload[i + 1u64])
+                let lo: Option<u8> = std.enc.hex_nibble(payload[i + 2u64])
+                match (hi, lo) {
+                    (.Some(h), .Some(l)) => {
+                        out.push((h << 4u8) | l)
+                        i += 3u64
+                        continue
+                    },
+                    _ => (),
+                }
+            }
+            out.push(payload[i])
+            i += 1u64
+        }
+        .Some(DataUri { media_type, data: Binary.new(move out) })
+    }
+}
+
+/// Format `d` as an RFC 2397 Base64 `data:` URI.
+pub fn DataUri.to_uri(d: DataUri) -> str {
+    let b64: str = d.data.to_base64()
+    match d.media_type {
+        .Some(mt) => "data:${mt};base64,${b64}",
+        .None => "data:;base64,${b64}",
+    }
+}
+
+/// RFC 5545 weekday code (`MO`..`SU`).
+@derive(Copy, Eq, Ord, Show)
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+/// Parse a 2-letter RFC 5545 weekday code (`MO`, `TU`, `WE`, `TH`, `FR`, `SA`, `SU`) case-insensitively.
+pub fn Weekday.parse_bytes(bytes: [u8]) -> Option<Weekday> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if s.len() != 2u64 { return .None }
+    let c0: u8 = ASCII_UPPER[s[0u64].to_u64()]
+    let c1: u8 = ASCII_UPPER[s[1u64].to_u64()]
+    if c0 == 77u8 && c1 == 79u8 { return .Some(.Monday) }
+    if c0 == 84u8 && c1 == 85u8 { return .Some(.Tuesday) }
+    if c0 == 87u8 && c1 == 69u8 { return .Some(.Wednesday) }
+    if c0 == 84u8 && c1 == 72u8 { return .Some(.Thursday) }
+    if c0 == 70u8 && c1 == 82u8 { return .Some(.Friday) }
+    if c0 == 83u8 && c1 == 65u8 { return .Some(.Saturday) }
+    if c0 == 83u8 && c1 == 85u8 { return .Some(.Sunday) }
+    .None
+}
+
+/// Canonical 2-letter RFC 5545 weekday code.
+pub fn Weekday.to_ics(w: Weekday) -> str {
+    match w {
+        .Monday => "MO",
+        .Tuesday => "TU",
+        .Wednesday => "WE",
+        .Thursday => "TH",
+        .Friday => "FR",
+        .Saturday => "SA",
+        .Sunday => "SU",
+    }
+}
+
+/// A `BYDAY` item combining an optional signed week ordinal (`-1`, `+2`, etc.) with a `Weekday`.
+@derive(Copy, Eq, Show)
+pub struct WeekdayNum {
+    pub ordinal: Option<i16> = .None,
+    pub weekday: Weekday,
+}
+
+/// Construct an unnumbered weekday (e.g. `MO`).
+pub fn WeekdayNum.plain(weekday: Weekday) -> WeekdayNum {
+    WeekdayNum { ordinal: .None, weekday }
+}
+
+/// Construct a numbered weekday (e.g. `-1SU`, `2MO`).
+pub fn WeekdayNum.nth(ordinal: i16, weekday: Weekday) -> WeekdayNum {
+    WeekdayNum { ordinal: .Some(ordinal), weekday }
+}
+
+/// Parse a `BYDAY` item (e.g. `MO`, `-1SU`, `+2TU`).
+pub fn WeekdayNum.parse_bytes(bytes: [u8]) -> Option<WeekdayNum> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if s.len() < 2u64 { return .None }
+    let wd_at: u64 = s.len() - 2u64
+    let .Some(wd) = Weekday.parse_bytes(s[wd_at..s.len()]) else { return .None }
+    if wd_at == 0u64 {
+        return .Some(WeekdayNum { ordinal: .None, weekday: wd })
+    }
+    let .Some(ord) = parse_i64_bytes(s[0u64..wd_at]) else { return .None }
+    if ord == 0i64 || ord < -53i64 || ord > 53i64 { return .None }
+    .Some(WeekdayNum { ordinal: .Some(ord.to_i16()), weekday: wd })
+}
+
+/// Serialize `wn` in RFC 5545 format (e.g. `-1SU`, `MO`).
+pub fn WeekdayNum.to_ics(wn: WeekdayNum) -> str {
+    match wn.ordinal {
+        .Some(n) => "${n}${wn.weekday.to_ics()}",
+        .None => wn.weekday.to_ics(),
+    }
+}
+
+/// RFC 5545 recurrence frequency (`FREQ`).
+@derive(Copy, Eq, Show)
+pub enum Frequency {
+    Secondly,
+    Minutely,
+    Hourly,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+/// Parse a `FREQ` token case-insensitively from bytes.
+pub fn Frequency.parse_bytes(bytes: [u8]) -> Option<Frequency> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "DAILY") { return .Some(.Daily) }
+    if eq_ascii_ci_str(s, "WEEKLY") { return .Some(.Weekly) }
+    if eq_ascii_ci_str(s, "MONTHLY") { return .Some(.Monthly) }
+    if eq_ascii_ci_str(s, "YEARLY") { return .Some(.Yearly) }
+    if eq_ascii_ci_str(s, "HOURLY") { return .Some(.Hourly) }
+    if eq_ascii_ci_str(s, "MINUTELY") { return .Some(.Minutely) }
+    if eq_ascii_ci_str(s, "SECONDLY") { return .Some(.Secondly) }
+    .None
+}
+
+/// Canonical uppercase RFC 5545 frequency keyword.
+pub fn Frequency.to_ics(f: Frequency) -> str {
+    match f {
+        .Secondly => "SECONDLY",
+        .Minutely => "MINUTELY",
+        .Hourly => "HOURLY",
+        .Daily => "DAILY",
+        .Weekly => "WEEKLY",
+        .Monthly => "MONTHLY",
+        .Yearly => "YEARLY",
+    }
+}
+
+/// Structured RFC 5545 `RECUR` (`RRULE`) value.
+@derive(Eq, Show)
+pub struct Recur {
+    pub freq: Frequency,
+    pub until: Option<DateOrDateTime> = .None,
+    pub count: Option<u64> = .None,
+    pub interval: Option<u32> = .None,
+    pub bysecond: Vec<u8> = [],
+    pub byminute: Vec<u8> = [],
+    pub byhour: Vec<u8> = [],
+    pub byday: Vec<WeekdayNum> = [],
+    pub bymonthday: Vec<i8> = [],
+    pub byyearday: Vec<i16> = [],
+    pub byweekno: Vec<i8> = [],
+    pub bymonth: Vec<u8> = [],
+    pub bysetpos: Vec<i16> = [],
+    pub wkst: Option<Weekday> = .None,
+}
+
+/// Create a minimal recurrence rule with the given frequency.
+pub fn Recur.new(freq: Frequency) -> Recur {
+    Recur { freq }
+}
+
+/// Set `UNTIL` on `r`.
+pub fn Recur.with_until(move r: Recur, move until: DateOrDateTime) -> Recur {
+    let out: Recur = move r
+    out.until = .Some(until)
+    out
+}
+
+/// Set `COUNT` on `r`.
+pub fn Recur.with_count(move r: Recur, count: u64) -> Recur {
+    let out: Recur = move r
+    out.count = .Some(count)
+    out
+}
+
+/// Set `INTERVAL` on `r`.
+pub fn Recur.with_interval(move r: Recur, interval: u32) -> Recur {
+    let out: Recur = move r
+    out.interval = .Some(interval)
+    out
+}
+
+/// Set `BYDAY` on `r`.
+pub fn Recur.with_byday(move r: Recur, move byday: Vec<WeekdayNum>) -> Recur {
+    let out: Recur = move r
+    out.byday = byday
+    out
+}
+
+/// Set `BYMONTH` on `r`.
+pub fn Recur.with_bymonth(move r: Recur, move bymonth: Vec<u8>) -> Recur {
+    let out: Recur = move r
+    out.bymonth = bymonth
+    out
+}
+
+/// Set `BYMONTHDAY` on `r`.
+pub fn Recur.with_bymonthday(move r: Recur, move bymonthday: Vec<i8>) -> Recur {
+    let out: Recur = move r
+    out.bymonthday = bymonthday
+    out
+}
+
+/// Set `BYSETPOS` on `r`.
+pub fn Recur.with_bysetpos(move r: Recur, move bysetpos: Vec<i16>) -> Recur {
+    let out: Recur = move r
+    out.bysetpos = bysetpos
+    out
+}
+
+/// Set `WKST` on `r`.
+pub fn Recur.with_wkst(move r: Recur, wkst: Weekday) -> Recur {
+    let out: Recur = move r
+    out.wkst = .Some(wkst)
+    out
+}
+
+/// Parse an RFC 5545 `RRULE` value from bytes.
+pub fn Recur.parse_bytes(bytes: [u8]) -> Recur fails { ParseError } {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    let r: Recur = Recur { freq: .Daily }
+    let has_freq: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+
+    while pos < n {
+        let part_end: u64 = pos
+        while part_end < n && s[part_end] != 59u8 {
+            part_end += 1u64
+        }
+        let part: [u8] = trim_ascii_bytes(s[pos..part_end])
+        pos = if part_end < n { part_end + 1u64 } else { n }
+        if part.len() == 0u64 { continue }
+
+        let eq: u64 = part.len()
+        for i in 0u64..part.len() {
+            if part[i] == 61u8 {
+                eq = i
+                break
+            }
+        }
+        if eq == 0u64 || eq + 1u64 >= part.len() {
+            fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: bytes_to_str_lossy(part) }
+        }
+        let key: [u8] = trim_ascii_bytes(part[0u64..eq])
+        let val: [u8] = trim_ascii_bytes(part[eq + 1u64..part.len()])
+
+        if eq_ascii_ci_str(key, "FREQ") {
+            let .Some(f) = Frequency.parse_bytes(val) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "unknown FREQ" }
+            }
+            r.freq = f
+            has_freq = true
+        } else if eq_ascii_ci_str(key, "UNTIL") {
+            r.until = .Some(DateOrDateTime.parse_bytes(val, .None, false)?)
+        } else if eq_ascii_ci_str(key, "COUNT") {
+            let .Some(c) = parse_u64_bytes(val) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid COUNT" }
+            }
+            r.count = .Some(c)
+        } else if eq_ascii_ci_str(key, "INTERVAL") {
+            let .Some(iv) = parse_u64_bytes(val) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid INTERVAL" }
+            }
+            if iv == 0u64 || iv > std.u32.MAX.to_u64() {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "INTERVAL out of range" }
+            }
+            r.interval = .Some(iv.to_u32())
+        } else if eq_ascii_ci_str(key, "WKST") {
+            let .Some(w) = Weekday.parse_bytes(val) else {
+                fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid WKST" }
+            }
+            r.wkst = .Some(w)
+        } else if eq_ascii_ci_str(key, "BYDAY") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let item: [u8] = trim_ascii_bytes(val[p..e])
+                if item.len() > 0u64 {
+                    let .Some(wn) = WeekdayNum.parse_bytes(item) else {
+                        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYDAY" }
+                    }
+                    r.byday.push(wn)
+                }
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYSECOND") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_u64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYSECOND" }
+                }
+                if v > 60u64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYSECOND out of range" }
+                }
+                r.bysecond.push(v.to_u8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYMINUTE") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_u64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYMINUTE" }
+                }
+                if v > 59u64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYMINUTE out of range" }
+                }
+                r.byminute.push(v.to_u8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYHOUR") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_u64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYHOUR" }
+                }
+                if v > 23u64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYHOUR out of range" }
+                }
+                r.byhour.push(v.to_u8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYMONTHDAY") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_i64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYMONTHDAY" }
+                }
+                if v == 0i64 || v < -31i64 || v > 31i64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYMONTHDAY out of range" }
+                }
+                r.bymonthday.push(v.to_i8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYYEARDAY") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_i64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYYEARDAY" }
+                }
+                if v == 0i64 || v < -366i64 || v > 366i64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYYEARDAY out of range" }
+                }
+                r.byyearday.push(v.to_i16())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYWEEKNO") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_i64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYWEEKNO" }
+                }
+                if v == 0i64 || v < -53i64 || v > 53i64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYWEEKNO out of range" }
+                }
+                r.byweekno.push(v.to_i8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYMONTH") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_u64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYMONTH" }
+                }
+                if v < 1u64 || v > 12u64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYMONTH out of range" }
+                }
+                r.bymonth.push(v.to_u8())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        } else if eq_ascii_ci_str(key, "BYSETPOS") {
+            let p: u64 = 0u64
+            while p < val.len() {
+                let e: u64 = p
+                while e < val.len() && val[e] != 44u8 { e += 1u64 }
+                let .Some(v) = parse_i64_bytes(val[p..e]) else {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "invalid BYSETPOS" }
+                }
+                if v == 0i64 || v < -366i64 || v > 366i64 {
+                    fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "BYSETPOS out of range" }
+                }
+                r.bysetpos.push(v.to_i16())
+                p = if e < val.len() { e + 1u64 } else { val.len() }
+            }
+        }
+    }
+
+    if !has_freq {
+        fail ParseError.InvalidValue { offset: 0u64, line: 0u64, kind: "RRULE", detail: "missing FREQ" }
+    }
+    r
+}
+
+/// Parse an RFC 5545 `Recur` from `str`.
+pub fn Recur.parse(s: str) -> Recur fails { ParseError } {
+    let b: [u8] = s
+    Recur.parse_bytes(b)?
+}
+
+/// Serialize `r` in RFC 5545 `FREQ=...;...` format.
+pub fn Recur.to_ics(r: Recur) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("FREQ=")
+    buf.push_str(r.freq.to_ics())
+    if r.until is .Some(u) {
+        buf.push_str(";UNTIL=")
+        buf.push_str(u.to_ics())
+    }
+    if r.count is .Some(c) {
+        buf.push_str(";COUNT=")
+        buf.push_u64(c)
+    }
+    if r.interval is .Some(iv) {
+        buf.push_str(";INTERVAL=")
+        buf.push_u64(iv.to_u64())
+    }
+    if !r.bysecond.is_empty() {
+        buf.push_str(";BYSECOND=")
+        for i in 0u64..r.bysecond.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_u64(r.bysecond[i].to_u64())
+        }
+    }
+    if !r.byminute.is_empty() {
+        buf.push_str(";BYMINUTE=")
+        for i in 0u64..r.byminute.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_u64(r.byminute[i].to_u64())
+        }
+    }
+    if !r.byhour.is_empty() {
+        buf.push_str(";BYHOUR=")
+        for i in 0u64..r.byhour.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_u64(r.byhour[i].to_u64())
+        }
+    }
+    if !r.byday.is_empty() {
+        buf.push_str(";BYDAY=")
+        for i in 0u64..r.byday.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_str(r.byday[i].to_ics())
+        }
+    }
+    if !r.bymonthday.is_empty() {
+        buf.push_str(";BYMONTHDAY=")
+        for i in 0u64..r.bymonthday.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_i64(r.bymonthday[i].to_i64())
+        }
+    }
+    if !r.byyearday.is_empty() {
+        buf.push_str(";BYYEARDAY=")
+        for i in 0u64..r.byyearday.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_i64(r.byyearday[i].to_i64())
+        }
+    }
+    if !r.byweekno.is_empty() {
+        buf.push_str(";BYWEEKNO=")
+        for i in 0u64..r.byweekno.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_i64(r.byweekno[i].to_i64())
+        }
+    }
+    if !r.bymonth.is_empty() {
+        buf.push_str(";BYMONTH=")
+        for i in 0u64..r.bymonth.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_u64(r.bymonth[i].to_u64())
+        }
+    }
+    if !r.bysetpos.is_empty() {
+        buf.push_str(";BYSETPOS=")
+        for i in 0u64..r.bysetpos.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_i64(r.bysetpos[i].to_i64())
+        }
+    }
+    if r.wkst is .Some(w) {
+        buf.push_str(";WKST=")
+        buf.push_str(w.to_ics())
+    }
+    buf.into_str_lossy()
+}

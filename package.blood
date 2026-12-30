@@ -1,0 +1,10 @@
+/// Pure Blood RFC 5545 / RFC 7986 iCalendar and RFC 2426 / RFC 6350 vCard (3.0 & 4.0) parser,
+/// fluent builder, 75-octet UTF-8 folding serializer, and structured JSON/jCal/jCard bridge.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding
+/// `wasm32-unknown-unknown` compatible.
+Package {
+    name: "calcard"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

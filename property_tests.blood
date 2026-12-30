@@ -1,0 +1,168 @@
+/// Property and fuzz tests using `std.Tape`: verifies trap-free parsing on arbitrary byte inputs,
+/// UTF-8-safe 75-octet line folding invariants, RFC 6868 roundtrips, and structured iCalendar /
+/// vCard roundtrip + RFC 8259 JSON validity.
+namespace calcard
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+/// Draw a rich UTF-8 string mixing ASCII, punctuation/delimiters, newlines, accented Latin,
+/// CJK, and 4-byte emojis.
+priv fn draw_rich_utf8(mut t: std.Tape, max_tokens: u64) -> str {
+    let pieces: [str; 16] = [
+        "a", "Z", " ", ",", ";", "\\", "\n", ":",
+        "^", "\"", "'", "é", "ã", "日", "➡", "🚀",
+    ]
+    let n: u64 = t.pick(max_tokens + 1u64)
+    let out: str = ""
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(16u64)
+        out.push(pieces[idx])
+    }
+    out
+}
+
+/// Draw a safe RFC 6868 parameter value string (no CR).
+priv fn draw_param_text(mut t: std.Tape, max_tokens: u64) -> str {
+    let pieces: [str; 12] = [
+        "a", " ", ",", ";", ":", "^", "\"", "'", "\n", "ç", "本", "🔥",
+    ]
+    let n: u64 = t.pick(max_tokens + 1u64)
+    let out: str = ""
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(12u64)
+        out.push(pieces[idx])
+    }
+    out
+}
+
+test "property: arbitrary bytes never trap on any calcard parser (lenient and strict)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+        let slice: [u8] = raw.view_of()
+
+        let r_all: Result<Vec<CalCard>, ParseError> = try parse_all_bytes(slice)
+        let r_all_s: Result<Vec<CalCard>, ParseError> = try parse_all_with(slice, ParseOptions.strict())
+        let r_ical: Result<ICalendar, ParseError> = try parse_icalendar_bytes(slice)
+        let r_vcard: Result<VCard, ParseError> = try parse_vcard_bytes(slice)
+        let r_dt: Result<DateTime, ParseError> = try DateTime.parse_bytes(slice, .None)
+        let r_pdt: Result<PartialDateTime, ParseError> = try PartialDateTime.parse_bytes(slice)
+        let r_dur: Result<Duration, ParseError> = try Duration.parse_bytes(slice)
+        let r_per: Result<Period, ParseError> = try Period.parse_bytes(slice)
+        let r_off: Result<UtcOffset, ParseError> = try UtcOffset.parse_bytes(slice)
+        let r_rrule: Result<Recur, ParseError> = try Recur.parse_bytes(slice)
+
+        assert r_all.is_ok() || r_all.is_err()
+        assert r_all_s.is_ok() || r_all_s.is_err()
+        assert r_ical.is_ok() || r_ical.is_err()
+        assert r_vcard.is_ok() || r_vcard.is_err()
+        assert r_dt.is_ok() || r_dt.is_err()
+        assert r_pdt.is_ok() || r_pdt.is_err()
+        assert r_dur.is_ok() || r_dur.is_err()
+        assert r_per.is_ok() || r_per.is_err()
+        assert r_off.is_ok() || r_off.is_err()
+        assert r_rrule.is_ok() || r_rrule.is_err()
+    }
+}
+
+test "property: arbitrary UTF-8 text folds at <= 75 octets on UTF-8 boundaries and roundtrips" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let text: str = draw_rich_utf8(mut t, 60u64)
+        let w: FoldingWriter = FoldingWriter.new()
+        w.write_text_property(.None, "DESCRIPTION", [], text)
+        let folded: str = w.finish()
+        assert_valid_folded_lines(folded)
+
+        let lines: Vec<str> = unfold_lines(folded)
+        assert lines.len() == 1u64
+        let prop: Property = parse_content_line(lines[0u64])?
+        assert prop.name == "DESCRIPTION"
+        assert unescape_text(prop.value) == text
+    }
+}
+
+test "property: arbitrary RFC 6868 parameter values roundtrip losslessly" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let pval: str = draw_param_text(mut t, 40u64)
+        let w: FoldingWriter = FoldingWriter.new()
+        let params: Vec<Parameter> = [Parameter.new("CN", pval)]
+        w.write_raw_property(.None, "ATTENDEE", params.view_of(), "mailto:test@example.com")
+        let folded: str = w.finish()
+        assert_valid_folded_lines(folded)
+
+        let lines: Vec<str> = unfold_lines(folded)
+        assert lines.len() == 1u64
+        let prop: Property = parse_content_line(lines[0u64])?
+        assert prop.param_first("CN") == .Some(pval)
+    }
+}
+
+test "property: generated VEvent roundtrips ICS and produces valid JSON/jCal" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let year: u16 = (2000u64 + t.pick(50u64)).to_u16()
+        let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+        let day: u8 = (1u64 + t.pick(28u64)).to_u8()
+        let hour: u8 = t.pick(24u64).to_u8()
+        let min: u8 = t.pick(60u64).to_u8()
+        let sec: u8 = t.pick(60u64).to_u8()
+        let summary: str = draw_rich_utf8(mut t, 35u64)
+        let desc: str = draw_rich_utf8(mut t, 45u64)
+        let dur_mins: u32 = (1u64 + t.pick(180u64)).to_u32()
+
+        let ev: VEvent = VEvent.new("prop-ev-${year}-${month}-${day}-${hour}")
+            .with_summary(summary)
+            .with_description(desc)
+            .with_dtstart(.DateTime(DateTime.utc(year, month, day, hour, min, sec)))
+            .with_duration(Duration.minutes(dur_mins))
+            .with_status(.Confirmed)
+        let cal: ICalendar = ICalendar.new().with_event(move ev)
+
+        let ics: str = cal.to_ics()
+        assert_valid_folded_lines(ics)
+        let parsed: ICalendar = parse_icalendar(ics)?
+        assert parsed == cal
+
+        let _ = std.json.Value.parse(icalendar_to_json(parsed))?
+        let _ = std.json.Value.parse(icalendar_to_jcal(parsed))?
+    }
+}
+
+test "property: generated VCard 4.0 roundtrips VCF and produces valid JSON/jCard" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let full_name: str = draw_rich_utf8(mut t, 30u64)
+        let fam: str = draw_rich_utf8(mut t, 15u64)
+        let giv: str = draw_rich_utf8(mut t, 15u64)
+        let street: str = draw_rich_utf8(mut t, 25u64)
+        let pref: u8 = (1u64 + t.pick(100u64)).to_u8()
+
+        let adr: StructuredAddress = StructuredAddress.new()
+            .with_street(street)
+            .with_country("Brasil")
+            .with_type("work")
+            .with_pref(pref)
+
+        let card: VCard = VCard.v4(full_name)
+            .with_n(StructuredName.simple(fam, giv))
+            .with_email(TypedText.new("user@example.com").with_group("g1").with_pref(pref))
+            .with_adr(move adr)
+
+        let vcf: str = card.to_vcf()
+        assert_valid_folded_lines(vcf)
+        let parsed: VCard = parse_vcard(vcf)?
+        assert parsed == card
+
+        let _ = std.json.Value.parse(vcard_to_json(parsed))?
+        let _ = std.json.Value.parse(vcard_to_jcard(parsed))?
+    }
+}

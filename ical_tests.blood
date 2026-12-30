@@ -1,0 +1,492 @@
+/// Comprehensive RFC 5545 + RFC 7986 iCalendar tests: value types, upstream fixtures from
+/// `stalwartlabs/calcard` and `hoodie/icalendar`, builders, roundtrips, and error handling.
+namespace calcard
+
+test "Date, DateTime, UtcOffset, Duration, Period, Geo, Binary, and Recur value types" {
+    // Date
+    let d: Date = Date.parse("20261230")?
+    assert d == Date { year: 2026u16, month: 12u8, day: 30u8 }
+    assert d.to_ics() == "20261230"
+    assert d.to_iso() == "2026-12-30"
+    assert Date.parse("2024-02-29")? == Date { year: 2024u16, month: 2u8, day: 29u8 }
+    let bad_leap: Result<Date, ParseError> = try Date.parse("20250229")
+    assert bad_leap is .Err(.InvalidValue { .. })
+
+    // UtcOffset (4-digit, 6-digit, extended, Z)
+    let off1: UtcOffset = UtcOffset.parse("-0300")?
+    assert off1.to_seconds() == -10800i32
+    assert off1.to_ics() == "-0300"
+    assert off1.to_iso() == "-03:00"
+    let off2: UtcOffset = UtcOffset.parse("+011212")?
+    assert off2.hours == 1u8 && off2.minutes == 12u8 && off2.seconds == 12u8
+    assert off2.to_ics() == "+011212"
+    assert UtcOffset.parse("-06:00")? == UtcOffset { negative: true, hours: 6u8, minutes: 0u8, seconds: 0u8 }
+
+    // DateTime (floating, UTC, TZID)
+    let dt_utc: DateTime = DateTime.parse("20201119T112915Z")?
+    assert dt_utc == DateTime.utc(2020u16, 11u8, 19u8, 11u8, 29u8, 15u8)
+    assert dt_utc.to_ics() == "20201119T112915Z"
+    assert dt_utc.to_iso() == "2020-11-19T11:29:15Z"
+
+    let dt_tz: DateTime = DateTime.parse_bytes("20201124T110000", .Some("America/Sao_Paulo"))?
+    assert dt_tz.tz == .Tzid("America/Sao_Paulo")
+    assert dt_tz.tzid() == .Some("America/Sao_Paulo")
+
+    // Duration
+    let dur1: Duration = Duration.parse("-PT15M")?
+    assert dur1.negative && dur1.minutes == 15u32
+    assert dur1.to_seconds() == -900i64
+    assert dur1.to_ics() == "-PT15M"
+
+    let dur2: Duration = Duration.parse("P1W")?
+    assert dur2.to_seconds() == 604800i64
+    assert dur2.to_ics() == "P1W"
+
+    let dur3: Duration = Duration.parse("P2DT3H4M5S")?
+    assert dur3.to_ics() == "P2DT3H4M5S"
+    assert Duration.parse("PT0S")?.to_ics() == "PT0S"
+
+    // Period
+    let p1: Period = Period.parse("19970101T180000Z/19970102T070000Z")?
+    assert p1.to_ics() == "19970101T180000Z/19970102T070000Z"
+    let p2: Period = Period.parse("19970101T180000Z/PT5H30M")?
+    assert p2.to_ics() == "19970101T180000Z/PT5H30M"
+
+    // Geo
+    let g: Geo = Geo.parse_ical_bytes("37.386013;-122.082932")?
+    assert g.latitude > 37.38 && g.latitude < 37.39
+    assert g.longitude < -122.08 && g.longitude > -122.09
+
+    // Binary (Base64 via std.enc)
+    let bin: Binary = Binary.from_base64("SGVsbG8sIENhbENhcmQh")?
+    assert std.text.from_utf8_slice(bin.bytes.view_of())? == "Hello, CalCard!"
+    assert bin.to_base64() == "SGVsbG8sIENhbENhcmQh"
+
+    // Recur (RRULE)
+    let r: Recur = Recur.parse("FREQ=WEEKLY;WKST=SU;UNTIL=20170814T045959Z;INTERVAL=2;BYDAY=MO,TH,-1SU;BYSETPOS=1,-1")?
+    assert r.freq == .Weekly
+    assert r.wkst == .Some(.Sunday)
+    assert r.interval == .Some(2u32)
+    assert r.byday.len() == 3u64
+    assert r.byday[2u64] == WeekdayNum.nth(-1i16, .Sunday)
+    assert r.bysetpos.len() == 2u64
+    let r_rt: Recur = Recur.parse(r.to_ics())?
+    assert r_rt == r
+}
+
+test "upstream fixture calcard/ical_001.ics: Exchange/Teams VTIMEZONE + VEVENT + VALARM + folded UTF-8" {
+    let ics: str = "BEGIN:VCALENDAR\r\n"
+    ics.push("METHOD:REQUEST\r\n")
+    ics.push("PRODID:Microsoft Exchange Server 2010\r\n")
+    ics.push("VERSION:2.0\r\n")
+    ics.push("BEGIN:VTIMEZONE\r\n")
+    ics.push("TZID:W. Europe Standard Time\r\n")
+    ics.push("BEGIN:STANDARD\r\n")
+    ics.push("DTSTART:16010101T030000\r\n")
+    ics.push("TZOFFSETFROM:+0200\r\n")
+    ics.push("TZOFFSETTO:+0100\r\n")
+    ics.push("RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10\r\n")
+    ics.push("END:STANDARD\r\n")
+    ics.push("BEGIN:DAYLIGHT\r\n")
+    ics.push("DTSTART:16010101T020000\r\n")
+    ics.push("TZOFFSETFROM:+0100\r\n")
+    ics.push("TZOFFSETTO:+0200\r\n")
+    ics.push("RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3\r\n")
+    ics.push("END:DAYLIGHT\r\n")
+    ics.push("END:VTIMEZONE\r\n")
+    ics.push("BEGIN:VEVENT\r\n")
+    ics.push("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Annonym Us\r\n")
+    ics.push(" ernames:mailto:Annonym.Usernames@email.com\r\n")
+    ics.push("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Testmeetin\r\n")
+    ics.push(" g channel:mailto:Testmeeting.channel@email365.onmicrosoft.com\r\n")
+    ics.push("DESCRIPTION;LANGUAGE=en-US:Line1\\nKlicken Sie hi\r\n")
+    ics.push(" er\\, um teilzunehmen\\nEnd\r\n")
+    ics.push("RRULE:FREQ=DAILY;UNTIL=20201126T100000Z;INTERVAL=2\r\n")
+    ics.push("UID:040000C08200E00074C5B7101A89E00800000000EEB3773267BEA601000000000000000\r\n")
+    ics.push(" 01000000023B1CC4F9EF21B4BBA06F5F3B4E42720\r\n")
+    ics.push("SUMMARY: Testmeeting ➡ ignore it!\r\n")
+    ics.push("DTSTART;TZID=W. Europe Standard Time:20201124T110000\r\n")
+    ics.push("DTEND;TZID=W. Europe Standard Time:20201124T113000\r\n")
+    ics.push("CLASS:PUBLIC\r\n")
+    ics.push("PRIORITY:5\r\n")
+    ics.push("DTSTAMP:20201119T112915Z\r\n")
+    ics.push("TRANSP:OPAQUE\r\n")
+    ics.push("STATUS:CONFIRMED\r\n")
+    ics.push("SEQUENCE:0\r\n")
+    ics.push("LOCATION;LANGUAGE=en-US:\r\n")
+    ics.push("BEGIN:VALARM\r\n")
+    ics.push("DESCRIPTION:REMINDER\r\n")
+    ics.push("TRIGGER;RELATED=START:-PT15M\r\n")
+    ics.push("ACTION:DISPLAY\r\n")
+    ics.push("END:VALARM\r\n")
+    ics.push("END:VEVENT\r\n")
+    ics.push("END:VCALENDAR\r\n")
+
+    let cal: ICalendar = parse_icalendar(ics)?
+    assert cal.method == .Some("REQUEST")
+    assert cal.prodid == .Some("Microsoft Exchange Server 2010")
+    assert cal.version == .Some("2.0")
+    assert cal.components.len() == 2u64
+
+    // Check VTIMEZONE
+    let .Timezone(tz) = cal.components[0u64] else { assert false; return }
+    assert tz.tzid == "W. Europe Standard Time"
+    assert tz.standard.len() == 1u64
+    assert tz.daylight.len() == 1u64
+    assert tz.standard[0u64].tzoffsetfrom == UtcOffset { negative: false, hours: 2u8, minutes: 0u8, seconds: 0u8 }
+    assert tz.standard[0u64].tzoffsetto == UtcOffset { negative: false, hours: 1u8, minutes: 0u8, seconds: 0u8 }
+    assert tz.standard[0u64].rrule[0u64].bymonth[0u64] == 10u8
+    assert tz.daylight[0u64].rrule[0u64].bymonth[0u64] == 3u8
+
+    // Check VEVENT
+    let .Event(ev) = cal.components[1u64] else { assert false; return }
+    assert ev.summary == .Some(" Testmeeting ➡ ignore it!")
+    assert ev.description == .Some("Line1\nKlicken Sie hier, um teilzunehmen\nEnd")
+    assert ev.attendees.len() == 2u64
+    assert ev.attendees[0u64].cn == .Some("Annonym Usernames")
+    assert ev.attendees[0u64].address.email() == .Some("Annonym.Usernames@email.com")
+    assert ev.attendees[0u64].role == .Some(.ReqParticipant)
+    assert ev.attendees[0u64].partstat == .Some(.NeedsAction)
+    assert ev.attendees[0u64].rsvp == .Some(true)
+    assert ev.attendees[1u64].cn == .Some("Testmeeting channel")
+    assert ev.priority == .Some(5u8)
+    assert ev.transp == .Some(.Opaque)
+    assert ev.status == .Some(.Confirmed)
+    assert ev.class == .Some(.Public)
+    assert ev.alarms.len() == 1u64
+    assert ev.alarms[0u64].action == .Display
+    assert ev.alarms[0u64].description == .Some("REMINDER")
+    assert ev.alarms[0u64].trigger == .Relative { duration: Duration.minutes(15u32).negated(), related: .Start }
+
+    // Roundtrip parse -> serialize -> parse
+    let ser1: str = cal.to_ics()
+    assert_valid_folded_lines(ser1)
+    let cal2: ICalendar = parse_icalendar(ser1)?
+    assert cal2 == cal
+    // Folding idempotence
+    assert cal2.to_ics() == ser1
+}
+
+test "upstream fixture calcard/ical_003.ics: comma-separated folded EXDATE + bare DATE EXDATE" {
+    let ics: str = "BEGIN:VCALENDAR\n"
+    ics.push("PRODID:-//Google Inc//Google Calendar 70.9054//EN\n")
+    ics.push("VERSION:2.0\n")
+    ics.push("CALSCALE:GREGORIAN\n")
+    ics.push("METHOD:PUBLISH\n")
+    ics.push("X-WR-CALNAME:ical\n")
+    ics.push("BEGIN:VEVENT\n")
+    ics.push("UID:98765432-ABCD\n")
+    ics.push("DTSTART;TZID=US/Central:20170216T090000\n")
+    ics.push("DTEND;TZID=US/Central:20170216T190000\n")
+    ics.push("EXDATE;TZID=US/Central:20170706T090000,20170717T090000,20170720T090000,20\n")
+    ics.push(" 170803T090000\n")
+    ics.push("RRULE:FREQ=WEEKLY;WKST=SU;UNTIL=20170814T045959Z;INTERVAL=2;BYDAY=MO,TH\n")
+    ics.push("SUMMARY:Example of comma-separated exdates\n")
+    ics.push("END:VEVENT\n")
+    ics.push("BEGIN:VEVENT\n")
+    ics.push("UID:1234567-ABCD\n")
+    ics.push("DTSTART:20170814T140000Z\n")
+    ics.push("EXDATE:20171219T060000\n")
+    ics.push("EXDATE:20200116\n")
+    ics.push("SUMMARY:Example of bare date exdate\n")
+    ics.push("END:VEVENT\n")
+    ics.push("END:VCALENDAR\n")
+
+    let cal: ICalendar = parse_icalendar(ics)?
+    assert cal.properties.len() == 1u64
+    assert cal.properties[0u64].name == "X-WR-CALNAME"
+    assert cal.components.len() == 2u64
+
+    let .Event(ev0) = cal.components[0u64] else { assert false; return }
+    assert ev0.exdate.len() == 4u64
+    assert ev0.exdate[3u64] == .DateTime(DateTime.with_tzid(2017u16, 8u8, 3u8, 9u8, 0u8, 0u8, "US/Central"))
+
+    let .Event(ev1) = cal.components[1u64] else { assert false; return }
+    assert ev1.exdate.len() == 2u64
+    assert ev1.exdate[0u64] == .DateTime(DateTime.floating(2017u16, 12u8, 19u8, 6u8, 0u8, 0u8))
+    assert ev1.exdate[1u64] == .Date(Date { year: 2020u16, month: 1u8, day: 16u8 })
+
+    let rt: ICalendar = parse_icalendar(cal.to_ics())?
+    assert rt == cal
+}
+
+test "upstream fixture icalendar/custom_component.ics: 6-digit TZ offsets + X-EVENT-SERIES Other component" {
+    let ics: str = "BEGIN:VCALENDAR\r\n"
+    ics.push("PRODID:-//Atlassian Confluence//Calendar Plugin 1.0//EN\r\n")
+    ics.push("VERSION:2.0\r\n")
+    ics.push("BEGIN:VTIMEZONE\r\n")
+    ics.push("TZID:Europe/Stockholm\r\n")
+    ics.push("TZURL:http://tzurl.org/zoneinfo/Europe/Stockholm\r\n")
+    ics.push("BEGIN:STANDARD\r\n")
+    ics.push("TZOFFSETFROM:+011212\r\n")
+    ics.push("TZOFFSETTO:+010014\r\n")
+    ics.push("TZNAME:SET\r\n")
+    ics.push("DTSTART:18790101T000000\r\n")
+    ics.push("RDATE:18790101T000000\r\n")
+    ics.push("END:STANDARD\r\n")
+    ics.push("END:VTIMEZONE\r\n")
+    ics.push("BEGIN:X-EVENT-SERIES\r\n")
+    ics.push("SUMMARY:iipax - Sprints\r\n")
+    ics.push("X-CONFLUENCE-SUBCALENDAR-TYPE:jira-agile-sprint\r\n")
+    ics.push("END:X-EVENT-SERIES\r\n")
+    ics.push("END:VCALENDAR\r\n")
+
+    let cal: ICalendar = parse_icalendar(ics)?
+    assert cal.components.len() == 2u64
+    let .Timezone(tz) = cal.components[0u64] else { assert false; return }
+    assert tz.standard[0u64].tzoffsetfrom == UtcOffset { negative: false, hours: 1u8, minutes: 12u8, seconds: 12u8 }
+    assert tz.standard[0u64].tzoffsetto == UtcOffset { negative: false, hours: 1u8, minutes: 0u8, seconds: 14u8 }
+
+    let .Other(rc) = cal.components[1u64] else { assert false; return }
+    assert rc.name == "X-EVENT-SERIES"
+    assert rc.properties.len() == 2u64
+    assert rc.properties[0u64].name == "SUMMARY"
+    assert rc.properties[0u64].value == "iipax - Sprints"
+
+    let rt: ICalendar = parse_icalendar(cal.to_ics())?
+    assert rt == cal
+}
+
+test "upstream fixture icalendar/attendee_parameter_lists: multi-value MEMBER, DELEGATED-TO, DELEGATED-FROM" {
+    let att: Attendee = Attendee.new("mailto:attendee@example.com")
+        .with_cn("Example: attendee")
+        .with_cutype(.Resource)
+        .with_role(.OptParticipant)
+        .with_partstat(.Tentative)
+        .with_rsvp(true)
+        .with_member("mailto:group1@example.com")
+        .with_member("mailto:group2@example.com")
+        .with_delegated_to("mailto:del1@example.com")
+        .with_delegated_to("mailto:del2@example.com")
+        .with_delegated_from("mailto:boss@example.com")
+    let ev: VEvent = VEvent.new("att-list-uid")
+        .with_summary("Attendee list test")
+        .with_attendee(move att)
+    let cal: ICalendar = ICalendar.new().with_event(move ev)
+
+    let ser: str = cal.to_ics()
+    assert_valid_folded_lines(ser)
+    let parsed: ICalendar = parse_icalendar(ser)?
+    assert parsed == cal
+    let .Event(pe) = parsed.components[0u64] else { assert false; return }
+    assert pe.attendees[0u64].member.len() == 2u64
+    assert pe.attendees[0u64].delegated_to.len() == 2u64
+    assert pe.attendees[0u64].delegated_from.len() == 1u64
+}
+
+test "VTodo, VJournal, VFreeBusy, VAlarm (AUDIO/EMAIL/absolute), Binary ATTACH, and RFC 7986 properties roundtrip" {
+    let alarm_abs: VAlarm = VAlarm.audio(Trigger.at(DateTime.utc(2026u16, 4u8, 3u8, 12u8, 0u8, 0u8)))
+        .with_repeat(4u32, Duration.seconds(3600u32))
+        .with_uid("alarm-uid-1")
+    let todo: VTodo = VTodo.new("todo-1@example.com")
+        .with_summary("Submit Income Taxes")
+        .with_description("Forms 1040, W-2; due soon")
+        .with_dtstart(.DateTime(DateTime.utc(2026u16, 1u8, 30u8, 13u8, 45u8, 0u8)))
+        .with_due(.DateTime(DateTime.floating(2026u16, 4u8, 15u8, 0u8, 0u8, 0u8)))
+        .with_status(.NeedsAction)
+        .with_priority(1u8)
+        .with_percent_complete(45u8)
+        .with_alarm(move alarm_abs)
+
+    let journal: VJournal = VJournal.new("journal-1@example.com")
+        .with_summary("Release Notes")
+        .with_description("Paragraph 1: parser ready.")
+        .with_description("Paragraph 2: tests passing.")
+        .with_dtstart(.Date(Date { year: 2026u16, month: 12u8, day: 30u8 }))
+        .with_status(.Final)
+
+    let fb_entry: FreeBusyEntry = FreeBusyEntry {
+        fbtype: .BusyUnavailable,
+        periods: [
+            Period.Range {
+                start: DateTime.utc(2026u16, 12u8, 30u8, 9u8, 0u8, 0u8),
+                end: DateTime.utc(2026u16, 12u8, 30u8, 10u8, 30u8, 0u8),
+            },
+            Period.Duration {
+                start: DateTime.utc(2026u16, 12u8, 30u8, 14u8, 0u8, 0u8),
+                duration: Duration.hours(2u32),
+            },
+        ],
+    }
+    let fb: VFreeBusy = VFreeBusy.new("fb-1@example.com")
+        .with_dtstart(DateTime.utc(2026u16, 12u8, 30u8, 0u8, 0u8, 0u8))
+        .with_dtend(DateTime.utc(2026u16, 12u8, 31u8, 0u8, 0u8, 0u8))
+        .with_freebusy(move fb_entry)
+
+    let raw_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let bin_att: Attachment = Attachment.binary(Binary.new(move raw_bytes), .Some("image/png"))
+    let ev: VEvent = VEvent.new("ev-bin-1")
+        .with_summary("Event with Binary Attachment & RFC 7986")
+        .with_geo(Geo.new(-23.55052, -46.633308))
+        .with_color("crimson")
+        .with_category("Engineering")
+        .with_category("Blood-Libs")
+        .with_organizer(Organizer.new("mailto:org@example.com").with_cn("Organizer, Chief"))
+        .with_attachment(move bin_att)
+        .with_alarm(VAlarm.email("Email Reminder", "Don't forget!", Trigger.before_end(Duration.minutes(5u32))))
+
+    let cal: ICalendar = ICalendar.new()
+        .with_calscale("GREGORIAN")
+        .with_method("PUBLISH")
+        .with_name("Sales, North; Q1\nCalendar")
+        .with_description("RFC 7986 Calendar Description")
+        .with_color("navy")
+        .with_refresh_interval(Duration.hours(12u32))
+        .with_event(move ev)
+        .with_todo(move todo)
+        .with_journal(move journal)
+        .with_freebusy(move fb)
+
+    let ser: str = cal.to_ics()
+    assert_valid_folded_lines(ser)
+    let parsed: ICalendar = parse_icalendar(ser)?
+    assert parsed == cal
+}
+
+test "strict mode rejects truncated/unterminated VCALENDAR and mismatched END" {
+    let truncated: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\n"
+    let r1: Result<ICalendar, ParseError> = try parse_icalendar_with(truncated, ParseOptions.strict())
+    assert r1 is .Err(.UnterminatedComponent { .. })
+
+    // Lenient mode recovers gracefully without crashing
+    let ok_lenient: ICalendar = parse_icalendar(truncated)?
+    assert ok_lenient.components.len() == 1u64
+
+    let mismatched: str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    let r2: Result<ICalendar, ParseError> = try parse_icalendar_with(mismatched, ParseOptions.strict())
+    assert r2 is .Err(.MismatchedEnd { .. })
+
+    let empty_r: Result<ICalendar, ParseError> = try parse_icalendar("")
+    assert empty_r is .Err(.UnexpectedEof { .. })
+
+    // Max depth guard protects against deeply nested components
+    let deep: str = "BEGIN:VCALENDAR\r\nBEGIN:X-A\r\nBEGIN:X-B\r\nBEGIN:X-C\r\nEND:X-C\r\nEND:X-B\r\nEND:X-A\r\nEND:VCALENDAR\r\n"
+    let r_depth: Result<ICalendar, ParseError> = try parse_icalendar_with(deep, ParseOptions.strict().with_max_depth(2u64))
+    assert r_depth is .Err(.MaxDepthExceeded { .. })
+    if r_depth is .Err(e) {
+        assert e.format().contains("maximum component nesting depth")
+    }
+}
+
+test "upstream fixture calcard/ical_002.ics: Apple iCal VTIMEZONE + X-WR-* + URL;VALUE=URI" {
+    let ics: str = "BEGIN:VCALENDAR\n"
+    ics.push("METHOD:PUBLISH\n")
+    ics.push("X-WR-TIMEZONE:America/Vancouver\n")
+    ics.push("PRODID:-//Apple Inc.//iCal 3.0//EN\n")
+    ics.push("CALSCALE:GREGORIAN\n")
+    ics.push("X-WR-CALNAME:weekly\n")
+    ics.push("VERSION:2.0\n")
+    ics.push("X-APPLE-CALENDAR-COLOR:#F57802\n")
+    ics.push("BEGIN:VTIMEZONE\n")
+    ics.push("TZID:America/Vancouver\n")
+    ics.push("BEGIN:DAYLIGHT\n")
+    ics.push("TZOFFSETFROM:-0800\n")
+    ics.push("TZOFFSETTO:-0700\n")
+    ics.push("DTSTART:20070311T020000\n")
+    ics.push("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\n")
+    ics.push("TZNAME:PDT\n")
+    ics.push("END:DAYLIGHT\n")
+    ics.push("BEGIN:STANDARD\n")
+    ics.push("TZOFFSETFROM:-0700\n")
+    ics.push("TZOFFSETTO:-0800\n")
+    ics.push("DTSTART:20071104T020000\n")
+    ics.push("RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\n")
+    ics.push("TZNAME:PST\n")
+    ics.push("END:STANDARD\n")
+    ics.push("END:VTIMEZONE\n")
+    ics.push("BEGIN:VEVENT\n")
+    ics.push("SEQUENCE:7\n")
+    ics.push("DESCRIPTION:It will pay the bills.\n")
+    ics.push("UID:CFE00EC6-AB4A-4FCE-A32F-6076BA1D8578\n")
+    ics.push("TRANSP:OPAQUE\n")
+    ics.push("URL;VALUE=URI:http://www.worklessparty.org/\n")
+    ics.push("DTSTART;TZID=America/Vancouver:20090309T090000\n")
+    ics.push("DTSTAMP:20090310T034303Z\n")
+    ics.push("SUMMARY:Go to work.\n")
+    ics.push("CREATED:20090310T033824Z\n")
+    ics.push("DTEND;TZID=America/Vancouver:20090309T170000\n")
+    ics.push("RRULE:FREQ=WEEKLY;INTERVAL=1\n")
+    ics.push("END:VEVENT\n")
+    ics.push("END:VCALENDAR\n")
+
+    let cal: ICalendar = parse_icalendar(ics)?
+    assert cal.calscale == .Some("GREGORIAN")
+    assert cal.properties.len() == 3u64
+    let .Timezone(tz) = cal.components[0u64] else { assert false; return }
+    assert tz.tzid == "America/Vancouver"
+    assert tz.daylight[0u64].tznames[0u64] == "PDT"
+    assert tz.standard[0u64].tznames[0u64] == "PST"
+
+    let .Event(ev) = cal.components[1u64] else { assert false; return }
+    assert ev.sequence == .Some(7u32)
+    assert ev.url == .Some("http://www.worklessparty.org/")
+    assert ev.created == .Some(DateTime.utc(2009u16, 3u8, 10u8, 3u8, 38u8, 24u8))
+    let rt: ICalendar = parse_icalendar(cal.to_ics())?
+    assert rt == cal
+}
+
+test "upstream fixtures icalendar-rb: bare VEVENT, recurrence VALUE=DATE, mixed attendees, and 3-pass folding consistency" {
+    // 1. Bare VEVENT (icalendar-rb/event.ics)
+    let bare: str = "BEGIN:VEVENT\n"
+    bare.push("DTSTAMP:20050118T211523Z\n")
+    bare.push("UID:bsuidfortestabc123\n")
+    bare.push("DTSTART;TZID=US-Mountain:20050120T170000\n")
+    bare.push("DTEND;TZID=US-Mountain:20050120T184500\n")
+    bare.push("CLASS:PRIVATE\n")
+    bare.push("GEO:37.386013;-122.0829322\n")
+    bare.push("ORGANIZER:mailto:joebob@random.net\n")
+    bare.push("PRIORITY:2\n")
+    bare.push("SUMMARY:This is a really long summary to test the method of unfolding lines\n")
+    bare.push(" \\, so I'm just going to make it a whole bunch of lines.\n")
+    bare.push("ATTACH:http://example.org/a.html\n")
+    bare.push("ATTACH:http://example.org/b.html\n")
+    bare.push("RDATE;TZID=US-Mountain:20050121T170000,20050122T170000\n")
+    bare.push("X-TEST-COMPONENT;QTEST=\"Hello, World\":Shouldn't double double quotes\n")
+    bare.push("END:VEVENT\n")
+
+    let cal_bare: ICalendar = parse_icalendar(bare)?
+    let .Event(ev) = cal_bare.components[0u64] else { assert false; return }
+    assert ev.summary == .Some("This is a really long summary to test the method of unfolding lines, so I'm just going to make it a whole bunch of lines.")
+    assert ev.attachments.len() == 2u64
+    assert ev.rdate.len() == 2u64
+    assert ev.properties.len() == 1u64
+    assert ev.properties[0u64].param_first("QTEST") == .Some("Hello, World")
+
+    // 2. Mixed complexity attendees (event_attendees_mixed_complexity.ics)
+    let mix: str = "BEGIN:VEVENT\n"
+    mix.push("UID:test-three-attendees-uid\n")
+    mix.push("ATTENDEE:mailto:attendee1@example.com\n")
+    mix.push("ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=TENTATIVE:mailto:attendee2@example.com\n")
+    mix.push("ATTENDEE;CUTYPE=RESOURCE;MEMBER=\"mailto:res1@example.com,mailto:res2@example.com\";RSVP=FALSE:mailto:resourceattendee@example.com\n")
+    mix.push("END:VEVENT\n")
+    let cal_mix: ICalendar = parse_icalendar(mix)?
+    let .Event(em) = cal_mix.components[0u64] else { assert false; return }
+    assert em.attendees.len() == 3u64
+    assert em.attendees[0u64].address.uri == "mailto:attendee1@example.com"
+    assert em.attendees[1u64].role == .Some(.OptParticipant)
+    assert em.attendees[1u64].partstat == .Some(.Tentative)
+    assert em.attendees[2u64].cutype == .Some(.Resource)
+    assert em.attendees[2u64].rsvp == .Some(false)
+    assert em.attendees[2u64].member.len() == 1u64
+
+    // 3. 3-pass folding consistency (icalendar/tests/folding_consistency.rs)
+    let long_desc: str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit; sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.\nUt enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. 日本語と絵文字🎉🚀も正しく折りたたまれます。"
+    let c0: ICalendar = ICalendar.new().with_event(
+        VEvent.new("fold-consistency-1")
+            .with_summary("Folding Consistency Test")
+            .with_description(long_desc)
+            .with_dtstart(.Date(Date { year: 2026u16, month: 3u8, day: 23u8 }))
+            .with_dtend(.Date(Date { year: 2026u16, month: 3u8, day: 24u8 }))
+            .with_class(.Confidential)
+    )
+    let s1: str = c0.to_ics()
+    assert_valid_folded_lines(s1)
+    let c1: ICalendar = parse_icalendar(s1)?
+    let s2: str = c1.to_ics()
+    let c2: ICalendar = parse_icalendar(s2)?
+    let s3: str = c2.to_ics()
+    assert c0 == c1
+    assert c1 == c2
+    assert s1 == s2
+    assert s2 == s3
+}

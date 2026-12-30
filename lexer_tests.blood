@@ -1,0 +1,156 @@
+/// Unit tests for the RFC 5545 / RFC 6350 / RFC 6868 content-line lexer, unfolder,
+/// text/parameter escaping, structured splitting, and 75-octet UTF-8 folding writer.
+namespace calcard
+
+/// Verify every physical line in `serialized` is `<= MAX_LINE_OCTETS` bytes and valid UTF-8.
+priv fn assert_valid_folded_lines(serialized: str) {
+    let b: [u8] = serialized
+    assert std.bytes.is_valid_utf8(b)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        if b[i] == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8 {
+            let line_len: u64 = i - start
+            assert line_len <= MAX_LINE_OCTETS
+            assert std.bytes.is_valid_utf8(b[start..i])
+            i += 2u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        assert (n - start) <= MAX_LINE_OCTETS
+        assert std.bytes.is_valid_utf8(b[start..n])
+    }
+}
+
+test "unfold_lines handles CRLF+SP, LF+SP, CRLF+HTAB, multi-line folds, and BOM" {
+    let input: str = "\u{FEFF}SUMMARY:Hello\r\n  world\r\n\tfrom\n Blood\r\nDESCRIPTION:Single line\n\nUID:abc-123\r\n"
+    let lines: Vec<str> = unfold_lines(input)
+    assert lines.len() == 3u64
+    // First line had CRLF + SP + SP -> one fold SP consumed, one content SP kept!
+    assert lines[0u64] == "SUMMARY:Hello worldfromBlood"
+    assert lines[1u64] == "DESCRIPTION:Single line"
+    assert lines[2u64] == "UID:abc-123"
+}
+
+test "unfold_lines zero-copy fast path matches folded path on UTF-8" {
+    let plain: str = "SUMMARY:Reunião técnica 日本語 🚀\r\n"
+    let folded: str = "SUMMARY:Reunião \r\n técnica \r\n\t日本語 \n 🚀\r\n"
+    let l1: Vec<str> = unfold_lines(plain)
+    let l2: Vec<str> = unfold_lines(folded)
+    assert l1.len() == 1u64
+    assert l2.len() == 1u64
+    assert l1[0u64] == "SUMMARY:Reunião técnica 日本語 🚀"
+    assert l2[0u64] == "SUMMARY:Reunião técnica 日本語 🚀"
+}
+
+test "parse_content_line parses group, name, quoted/multi params, and value" {
+    let p: Property = parse_content_line("item1.EMAIL;TYPE=\"work,internet\";PREF=1;X-CUSTOM=a,b:alice@example.com")?
+    assert p.group == .Some("item1")
+    assert p.name == "EMAIL"
+    assert p.value == "alice@example.com"
+    assert p.params.len() == 3u64
+    assert p.param_first("type") == .Some("work,internet")
+    assert p.param_first("PREF") == .Some("1")
+    let custom: Vec<str> = p.param_values("x-custom")
+    assert custom.len() == 2u64
+    assert custom[0u64] == "a"
+    assert custom[1u64] == "b"
+}
+
+test "parse_content_line decodes RFC 6868 ^n, ^^, and ^' parameter escapes" {
+    let line: str = "ATTENDEE;CN=\"Ada ^'The Countess^' Lovelace^^2^nLine2\";PARTSTAT=ACCEPTED:mailto:ada@example.com"
+    let p: Property = parse_content_line(line)?
+    assert p.name == "ATTENDEE"
+    assert p.param_first("CN") == .Some("Ada \"The Countess\" Lovelace^2\nLine2")
+    assert p.param_first("PARTSTAT") == .Some("ACCEPTED")
+    assert p.value == "mailto:ada@example.com"
+}
+
+test "parse_content_line preserves colon and semicolon inside quoted parameters" {
+    let line: str = "X-TEST;ALTREP=\"http://example.com:8080/a;b,c\";QTEST=\"Hello, World\":Value:with:colons"
+    let p: Property = parse_content_line(line)?
+    assert p.param_first("ALTREP") == .Some("http://example.com:8080/a;b,c")
+    assert p.param_first("QTEST") == .Some("Hello, World")
+    assert p.value == "Value:with:colons"
+}
+
+test "parse_content_line strict mode rejects malformed lines" {
+    let r1: Result<Property, ParseError> = try parse_content_line_with("NO_COLON_HERE", ParseOptions.strict())
+    assert r1 is .Err(.InvalidLine { .. })
+
+    let r2: Result<Property, ParseError> = try parse_content_line_with(":empty_name", ParseOptions.strict())
+    assert r2 is .Err(.InvalidLine { .. })
+
+    let r3: Result<Property, ParseError> = try parse_content_line_with("FOO;BAR=\"unterminated:val", ParseOptions.strict())
+    assert r3 is .Err(.InvalidLine { .. })
+
+    let r4: Result<Property, ParseError> = try parse_content_line_with("FOO;BARE:val", ParseOptions.strict())
+    assert r4 is .Err(.InvalidLine { .. })
+}
+
+test "unescape_text handles fast-path and all RFC 5545 / RFC 6350 escape sequences" {
+    assert unescape_text("Plain text without backslashes") == "Plain text without backslashes"
+    assert unescape_text("Sales\\, North\\; Q1\\nDraft\\\\Review\\NEnd") == "Sales, North; Q1\nDraft\\Review\nEnd"
+    let b: [u8] = "v3\\:colon\\,comma"
+    assert unescape_text_bytes(b, true) == "v3:colon,comma"
+    assert unescape_text_bytes(b, false) == "v3\\:colon,comma"
+}
+
+test "split_structured_fields preserves empty slots, escaped semicolons, and sub-commas" {
+    let b: [u8] = "De\\;La\\,Cruz;John;Philip,Paul;;Jr.,M.D."
+    let fields: Vec<Vec<str>> = split_structured_fields(b, false)
+    assert fields.len() == 5u64
+    assert fields[0u64].len() == 1u64
+    assert fields[0u64][0u64] == "De;La,Cruz"
+    assert fields[1u64][0u64] == "John"
+    assert fields[2u64].len() == 2u64
+    assert fields[2u64][0u64] == "Philip"
+    assert fields[2u64][1u64] == "Paul"
+    assert fields[3u64].len() == 0u64
+    assert fields[4u64].len() == 2u64
+    assert fields[4u64][0u64] == "Jr."
+    assert fields[4u64][1u64] == "M.D."
+}
+
+test "FoldingWriter folds ASCII, accented PT-BR, CJK, and 4-byte emojis at <= 75 octets without splitting UTF-8" {
+    let w: FoldingWriter = FoldingWriter.new()
+    // Mix 1-byte, 2-byte (é, ã, ç), 3-byte (日本語, ➡), and 4-byte (🚀🎉) across multiple 75B boundaries.
+    let long_text: str = "Descrição longa com acentuação: ação, coração, órgão, 日本語テスト、東京タワー、🚀🎉🔥💡🚀🎉🔥💡 — continuação até passar de duzentos octetos com vírgula, ponto; e quebra\nde linha!"
+    w.write_text_property(.None, "DESCRIPTION", [], long_text)
+    let out: str = w.finish()
+    assert_valid_folded_lines(out)
+    // Verify unfolding + parsing recovers exact text.
+    let lines: Vec<str> = unfold_lines(out)
+    assert lines.len() == 1u64
+    let prop: Property = parse_content_line(lines[0u64])?
+    assert prop.name == "DESCRIPTION"
+    assert unescape_text(prop.value) == long_text
+}
+
+test "FoldingWriter encodes RFC 6868 params and roundtrips through parse_content_line" {
+    let w: FoldingWriter = FoldingWriter.new()
+    let params: Vec<Parameter> = [
+        Parameter.new("CN", "Leo \"Nerd\" ^1\nLine2"),
+        Parameter.new("LABEL", "Line 1\nLine 2; Apt 3"),
+    ]
+    w.write_raw_property(.None, "ATTENDEE", params.view_of(), "mailto:leo@example.com")
+    let out: str = w.finish()
+    assert_valid_folded_lines(out)
+    let lines: Vec<str> = unfold_lines(out)
+    assert lines.len() == 1u64
+    let prop: Property = parse_content_line(lines[0u64])?
+    assert prop.param_first("CN") == .Some("Leo \"Nerd\" ^1\nLine2")
+    assert prop.param_first("LABEL") == .Some("Line 1\nLine 2; Apt 3")
+}
+
+test "eq_ascii_ci and LUT helpers perform zero-alloc case-insensitive matching" {
+    let a: [u8] = "vCaLeNdAr"
+    assert eq_ascii_ci_str(a, "VCALENDAR")
+    assert !eq_ascii_ci_str(a, "VCARD")
+    assert starts_with_ascii_ci("MaIlTo:user@example.com", "mailto:")
+    assert !starts_with_ascii_ci("http://example.com", "mailto:")
+}

@@ -1,0 +1,798 @@
+/// Performance-first RFC 5545 / RFC 6350 / RFC 6868 content-line lexer, unfolder, text/parameter
+/// unescaper, structured value splitter, and 75-octet UTF-8-safe folding writer.
+namespace calcard
+
+/// Maximum octets per physical line before RFC 5545 §3.1 / RFC 6350 §3.2 line folding (excluding CRLF).
+pub const MAX_LINE_OCTETS: u64 = 75u64
+
+/// Result of advancing a `LineScanner` by one logical unfolded content line.
+@derive(Copy, Eq, Show)
+priv enum UnfoldedLine {
+    /// Zero-copy fast path: the logical line lies directly at `src[start..end]`.
+    Slice { start: u64, end: u64, line: u64, offset: u64 },
+    /// Slow path: the logical line spanned multiple folded physical lines and was unfolded into
+    /// `LineScanner.fold_buf`.
+    Folded { line: u64, offset: u64 },
+    /// Reached end of input.
+    Eof,
+}
+
+/// Stateful scanner over `[u8]` that unfolds RFC 5545 / RFC 6350 lines (`CRLF`/`LF` + `SP`/`HTAB`)
+/// using a single reusable scratch buffer (`fold_buf`) on folded lines and zero copies on unfolded lines.
+priv struct LineScanner {
+    pos: u64,
+    line: u64,
+    fold_buf: std.bytes.Bytes,
+}
+
+/// Create a new `LineScanner` positioned at the start of `src` (skipping a UTF-8 BOM if present).
+priv fn scanner_new(src: [u8]) -> LineScanner {
+    let start: u64 = if src.len() >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    LineScanner {
+        pos: start,
+        line: 1u64,
+        fold_buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+/// Scan the next non-empty unfolded content line from `src`.
+priv fn scanner_next_line(mut sc: LineScanner, src: [u8]) -> UnfoldedLine {
+    let n: u64 = src.len()
+    while sc.pos < n {
+        let offset: u64 = sc.pos
+        let start_line: u64 = sc.line
+        let i: u64 = sc.pos
+        while i < n && src[i] != 10u8 && src[i] != 13u8 {
+            i += 1u64
+        }
+        let line_end: u64 = i
+        // Advance past CRLF / LF / CR.
+        if i < n {
+            if src[i] == 13u8 {
+                i += 1u64
+                if i < n && src[i] == 10u8 {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+            sc.line += 1u64
+        }
+
+        // Check for folding continuation: next physical line begins with SP or HTAB.
+        if i < n && is_ascii_ws(src[i]) {
+            sc.fold_buf.clear()
+            if line_end > offset {
+                sc.fold_buf.push_bytes(src[offset..line_end])
+            }
+            while i < n && is_ascii_ws(src[i]) {
+                // Consume exactly one leading fold whitespace octet (RFC 5545 §3.1).
+                i += 1u64
+                let seg_start: u64 = i
+                while i < n && src[i] != 10u8 && src[i] != 13u8 {
+                    i += 1u64
+                }
+                if i > seg_start {
+                    sc.fold_buf.push_bytes(src[seg_start..i])
+                }
+                if i < n {
+                    if src[i] == 13u8 {
+                        i += 1u64
+                        if i < n && src[i] == 10u8 {
+                            i += 1u64
+                        }
+                    } else {
+                        i += 1u64
+                    }
+                    sc.line += 1u64
+                }
+            }
+            sc.pos = i
+            if sc.fold_buf.len() == 0u64 {
+                continue
+            }
+            return .Folded { line: start_line, offset }
+        }
+
+        sc.pos = i
+        if line_end == offset {
+            // Skip blank lines between properties/components.
+            continue
+        }
+        return .Slice { start: offset, end: line_end, line: start_line, offset }
+    }
+    .Eof
+}
+
+/// Zero-copy-name parsed representation of a single unfolded content line.
+///
+/// The property name lies at `line_bytes[name_start..name_end]` and the raw value at
+/// `line_bytes[val_start..val_end]`, avoiding heap allocations for known property names and
+/// typed non-string values.
+priv struct RawLine {
+    group: Option<str>,
+    name_start: u64,
+    name_end: u64,
+    params: Vec<Parameter>,
+    val_start: u64,
+    val_end: u64,
+    line: u64,
+    offset: u64,
+}
+
+/// Unescape RFC 6868 parameter value sequences (`^n` -> `\n`, `^^` -> `^`, `^'` -> `"`) with a
+/// zero-copy fast path when no `^` byte is present.
+pub fn unescape_param_rfc6868(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    let has_caret: bool = for i in 0u64..n {
+        if bytes[i] == 94u8 { break true }
+    } else {
+        false
+    }
+    if !has_caret {
+        return bytes_to_str_lossy(bytes)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 94u8 && i + 1u64 < n {
+            let nxt: u8 = bytes[i + 1u64]
+            if nxt == 110u8 {
+                // ^n -> LF
+                out.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 94u8 {
+                // ^^ -> ^
+                out.push_byte(94u8)
+                i += 2u64
+                continue
+            } else if nxt == 39u8 {
+                // ^' -> "
+                out.push_byte(34u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Unescape RFC 5545 / RFC 6350 TEXT escape sequences (`\n`/`\N` -> LF, `\,` -> `,`, `\;` -> `;`,
+/// `\\` -> `\`, `\r` -> CR, and optionally `\:` -> `:` in vCard 3.0) with a fast path when no `\`
+/// is present.
+pub fn unescape_text_bytes(bytes: [u8], unescape_colon: bool) -> str {
+    let n: u64 = bytes.len()
+    let has_bs: bool = for i in 0u64..n {
+        if bytes[i] == 92u8 { break true }
+    } else {
+        false
+    }
+    if !has_bs {
+        return bytes_to_str_lossy(bytes)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = bytes[i + 1u64]
+            if nxt == 110u8 || nxt == 78u8 {
+                out.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+                continue
+            } else if nxt == 92u8 || nxt == 44u8 || nxt == 59u8 {
+                out.push_byte(nxt)
+                i += 2u64
+                continue
+            } else if unescape_colon && nxt == 58u8 {
+                out.push_byte(58u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Unescape an RFC 5545 / RFC 6350 TEXT string.
+pub fn unescape_text(s: str) -> str {
+    let b: [u8] = s
+    unescape_text_bytes(b, false)
+}
+
+/// Split `bytes` on unescaped occurrences of `sep` (typically `,` or `;`), optionally unescaping
+/// each element as RFC 5545 / RFC 6350 TEXT.
+priv fn split_escaped_bytes(bytes: [u8], sep: u8, unescape: bool, unescape_colon: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = bytes.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == sep {
+            let seg: [u8] = bytes[seg_start..i]
+            out.push(if unescape { unescape_text_bytes(seg, unescape_colon) } else { bytes_to_str_lossy(seg) })
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail: [u8] = bytes[seg_start..n]
+    out.push(if unescape { unescape_text_bytes(tail, unescape_colon) } else { bytes_to_str_lossy(tail) })
+    out
+}
+
+/// Split a structured vCard property (`N`, `ADR`) on unescaped `;` into fields, then split each
+/// non-empty field on unescaped `,` into sub-values and unescape each sub-value.
+/// Empty components (like `;;`) become an empty `Vec<str>` so empty positions are preserved.
+pub fn split_structured_fields(bytes: [u8], unescape_colon: bool) -> Vec<Vec<str>> {
+    let fields: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(7u64)
+    let n: u64 = bytes.len()
+    let field_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep: bool = i == n || bytes[i] == 59u8
+        if i < n && bytes[i] == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if at_sep {
+            let fslice: [u8] = bytes[field_start..i]
+            if fslice.len() == 0u64 {
+                fields.push([])
+            } else {
+                fields.push(split_escaped_bytes(fslice, 44u8, true, unescape_colon))
+            }
+            field_start = i + 1u64
+        }
+        i += 1u64
+    }
+    fields
+}
+
+/// Parse parameters starting at `pos` (pointing immediately after a `;`) up to `:` on `line`.
+/// Updates `pos` to point at `:` (or `line.len()` if missing).
+priv fn parse_params(
+    line: [u8],
+    mut pos: u64,
+    line_num: u64,
+    offset: u64,
+    strict: bool,
+) -> Vec<Parameter> fails { ParseError } {
+    let params: Vec<Parameter> = Vec.with_capacity<Parameter>(4u64)
+    let n: u64 = line.len()
+
+    while pos < n && line[pos] != 58u8 {
+        // Skip leading horizontal whitespace inside parameter segment.
+        while pos < n && is_ascii_ws(line[pos]) {
+            pos += 1u64
+        }
+        if pos >= n || line[pos] == 58u8 { break }
+        if line[pos] == 59u8 {
+            pos += 1u64
+            continue
+        }
+
+        let name_start: u64 = pos
+        while pos < n {
+            let b: u8 = line[pos]
+            if b == 61u8 || b == 59u8 || b == 58u8 { break }
+            pos += 1u64
+        }
+        let pname_bytes: [u8] = trim_ascii_bytes(line[name_start..pos])
+        if pname_bytes.len() == 0u64 {
+            if strict {
+                fail ParseError.InvalidLine { offset: offset + name_start, line: line_num, detail: "empty parameter name" }
+            }
+            if pos < n && line[pos] == 59u8 {
+                pos += 1u64
+                continue
+            }
+            break
+        }
+
+        if pos >= n || line[pos] == 59u8 || line[pos] == 58u8 {
+            // Bare vCard 2.1/3.0 parameter (e.g. `;WORK;VOICE;PREF` or `;QUOTED-PRINTABLE`)
+            // without `=`: preserve as parameter with empty value list or TYPE value.
+            let bare_val: str = ascii_upper_bytes(pname_bytes)
+            if strict {
+                // Allow bare parameters in vCard 3.0 only? In strict mode flag missing '='.
+                fail ParseError.InvalidLine {
+                    offset: offset + pos,
+                    line: line_num,
+                    detail: "parameter '${bare_val}' missing '='",
+                }
+            }
+            if eq_ascii_ci_str(pname_bytes, "BASE64") || eq_ascii_ci_str(pname_bytes, "B") {
+                params.push(Parameter.new("ENCODING", "b"))
+            } else if eq_ascii_ci_str(pname_bytes, "QUOTED-PRINTABLE") {
+                params.push(Parameter.new("ENCODING", "QUOTED-PRINTABLE"))
+            } else {
+                params.push(Parameter.new("TYPE", bare_val))
+            }
+            if pos < n && line[pos] == 59u8 {
+                pos += 1u64
+            }
+            continue
+        }
+
+        // Consume '='
+        pos += 1u64
+        let pname: str = ascii_upper_bytes(pname_bytes)
+        let values: Vec<str> = Vec.with_capacity<str>(1u64)
+
+        // Parse comma-separated parameter values (each quoted or unquoted).
+        while true {
+            if pos < n && line[pos] == 34u8 {
+                // Quoted parameter value: "..."
+                pos += 1u64
+                let q_start: u64 = pos
+                while pos < n && line[pos] != 34u8 {
+                    pos += 1u64
+                }
+                if pos >= n {
+                    if strict {
+                        fail ParseError.InvalidLine {
+                            offset: offset + q_start,
+                            line: line_num,
+                            detail: "unterminated quoted parameter value",
+                        }
+                    }
+                    values.push(unescape_param_rfc6868(line[q_start..n]))
+                    break
+                }
+                values.push(unescape_param_rfc6868(line[q_start..pos]))
+                pos += 1u64
+                // Skip optional whitespace after closing quote before ',', ';', or ':'.
+                while pos < n && is_ascii_ws(line[pos]) {
+                    pos += 1u64
+                }
+            } else {
+                let v_start: u64 = pos
+                while pos < n && line[pos] != 44u8 && line[pos] != 59u8 && line[pos] != 58u8 {
+                    pos += 1u64
+                }
+                values.push(unescape_param_rfc6868(line[v_start..pos]))
+            }
+
+            if pos < n && line[pos] == 44u8 {
+                pos += 1u64
+                continue
+            }
+            break
+        }
+
+        params.push(Parameter { name: pname, values })
+        if pos < n && line[pos] == 59u8 {
+            pos += 1u64
+        }
+    }
+
+    params
+}
+
+/// Parse an unfolded content line `[group.]NAME *(;PARAM=VAL) : VALUE` into a `RawLine`.
+priv fn parse_raw_line(
+    line: [u8],
+    line_num: u64,
+    offset: u64,
+    allow_group: bool,
+    strict: bool,
+) -> RawLine fails { ParseError } {
+    let n: u64 = line.len()
+    let pos: u64 = 0u64
+    let group: Option<str> = .None
+
+    // Scan identifier until '.', ';', or ':'.
+    let tok_start: u64 = 0u64
+    while pos < n {
+        let b: u8 = line[pos]
+        if b == 58u8 || b == 59u8 || (allow_group && b == 46u8) {
+            break
+        }
+        pos += 1u64
+    }
+
+    if allow_group && pos < n && line[pos] == 46u8 {
+        if pos == tok_start {
+            fail ParseError.InvalidLine { offset, line: line_num, detail: "empty group prefix before '.'" }
+        }
+        group = .Some(bytes_to_str_lossy(line[tok_start..pos]))
+        pos += 1u64
+        tok_start = pos
+        while pos < n && line[pos] != 58u8 && line[pos] != 59u8 {
+            pos += 1u64
+        }
+    }
+
+    let name_start: u64 = tok_start
+    let name_end: u64 = pos
+    // Trim surrounding ASCII whitespace on name in lenient mode.
+    while name_start < name_end && is_ascii_ws(line[name_start]) { name_start += 1u64 }
+    while name_end > name_start && is_ascii_ws(line[name_end - 1u64]) { name_end -= 1u64 }
+
+    if name_start >= name_end {
+        fail ParseError.InvalidLine { offset, line: line_num, detail: "empty property name" }
+    }
+
+    if strict {
+        for i in name_start..name_end {
+            if !is_name_byte(line[i]) {
+                fail ParseError.InvalidLine {
+                    offset: offset + i,
+                    line: line_num,
+                    detail: "invalid character in property name",
+                }
+            }
+        }
+    }
+
+    let params: Vec<Parameter> = []
+    if pos < n && line[pos] == 59u8 {
+        pos += 1u64
+        params = parse_params(line, mut pos, line_num, offset, strict)?
+    }
+
+    if pos >= n || line[pos] != 58u8 {
+        fail ParseError.InvalidLine { offset: offset + pos, line: line_num, detail: "missing ':' value separator" }
+    }
+    let val_start: u64 = pos + 1u64
+    RawLine {
+        group,
+        name_start,
+        name_end,
+        params,
+        val_start,
+        val_end: n,
+        line: line_num,
+        offset,
+    }
+}
+
+/// Convert a `RawLine` plus its underlying line bytes into an owned `Property`.
+priv fn raw_line_to_property(move raw: RawLine, line_bytes: [u8]) -> Property {
+    let r: RawLine = move raw
+    Property {
+        group: r.group,
+        name: ascii_upper_bytes(line_bytes[r.name_start..r.name_end]),
+        params: r.params,
+        value: bytes_to_str_lossy(line_bytes[r.val_start..r.val_end]),
+    }
+}
+
+/// Parse a single unfolded content line string into a `Property` using `opts` (allowing vCard group prefixes).
+pub fn parse_content_line_with(line: str, opts: ParseOptions) -> Property fails { ParseError } {
+    let b: [u8] = line
+    let strict: bool = opts.mode is .Strict
+    let raw: RawLine = parse_raw_line(b, 1u64, 0u64, true, strict)?
+    raw_line_to_property(move raw, b)
+}
+
+/// Parse a single unfolded content line string into a `Property` (lenient mode, group prefixes allowed).
+pub fn parse_content_line(line: str) -> Property fails { ParseError } {
+    parse_content_line_with(line, ParseOptions.default())?
+}
+
+/// Unfold all `CRLF/LF + SP/HTAB` line folds in `input` and return the unfolded logical lines.
+pub fn unfold_lines(input: str) -> Vec<str> {
+    let b: [u8] = input
+    let sc: LineScanner = scanner_new(b)
+    let out: Vec<str> = []
+    while true {
+        match scanner_next_line(mut sc, b) {
+            .Slice { start, end, .. } => out.push(bytes_to_str_lossy(b[start..end])),
+            .Folded { .. } => out.push(bytes_to_str_lossy(sc.fold_buf.view_of())),
+            .Eof => break,
+        }
+    }
+    out
+}
+
+/// RFC 5545 / RFC 6350 serializer writer with automatic line folding at `MAX_LINE_OCTETS` (75)
+/// UTF-8 octets, guaranteeing multi-byte UTF-8 characters are never split across fold boundaries.
+pub struct FoldingWriter {
+    pub out: std.bytes.Bytes,
+    priv line_octets: u64,
+}
+
+/// Create a `FoldingWriter` backed by a pre-allocated buffer of `cap` bytes.
+pub fn FoldingWriter.with_capacity(cap: u64) -> FoldingWriter {
+    FoldingWriter {
+        out: std.bytes.Bytes.with_capacity(cap),
+        line_octets: 0u64,
+    }
+}
+
+/// Create an empty `FoldingWriter`.
+pub fn FoldingWriter.new() -> FoldingWriter {
+    FoldingWriter.with_capacity(512u64)
+}
+
+/// Emit a CRLF fold continuation (`\r\n `) and reset the active line width to 1 octet.
+@inline
+priv fn FoldingWriter.fold(mut w: FoldingWriter) {
+    w.out.push_byte(13u8)
+    w.out.push_byte(10u8)
+    w.out.push_byte(32u8)
+    w.line_octets = 1u64
+}
+
+/// Terminate the current content line with CRLF (`\r\n`).
+@inline
+pub fn FoldingWriter.end_line(mut w: FoldingWriter) {
+    w.out.push_byte(13u8)
+    w.out.push_byte(10u8)
+    w.line_octets = 0u64
+}
+
+/// Write a single ASCII byte (`< 128`), folding before it if the line is already at 75 octets.
+@inline
+pub fn FoldingWriter.write_ascii_byte(mut w: FoldingWriter, b: u8) {
+    if w.line_octets >= MAX_LINE_OCTETS {
+        w.fold()
+    }
+    w.out.push_byte(b)
+    w.line_octets += 1u64
+}
+
+/// Write a small atomic ASCII sequence (e.g. `\\n`, `\\,`) without splitting it if it fits on a line.
+@inline
+pub fn FoldingWriter.write_atomic_ascii(mut w: FoldingWriter, s: str) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return }
+    if n < MAX_LINE_OCTETS && w.line_octets + n > MAX_LINE_OCTETS {
+        w.fold()
+    }
+    w.write_utf8_bytes(b)
+}
+
+/// Write UTF-8 bytes with 75-octet folding that strictly respects UTF-8 character boundaries.
+pub fn FoldingWriter.write_utf8_bytes(mut w: FoldingWriter, bytes: [u8]) {
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let avail: u64 = if w.line_octets >= MAX_LINE_OCTETS { 0u64 } else { MAX_LINE_OCTETS - w.line_octets }
+        if avail == 0u64 {
+            w.fold()
+            continue
+        }
+        let rem: u64 = n - pos
+        if rem <= avail {
+            w.out.push_bytes(bytes[pos..n])
+            w.line_octets += rem
+            return
+        }
+        // Choose the largest split `<= avail` that does not cut inside a multi-byte UTF-8 sequence.
+        let split: u64 = avail
+        while split > 0u64 && is_utf8_cont(bytes[pos + split]) {
+            split -= 1u64
+        }
+        if split == 0u64 {
+            if w.line_octets > 1u64 {
+                w.fold()
+                continue
+            }
+            // Even a fresh continuation line must emit at least one complete codepoint.
+            let step: u64 = 1u64
+            while pos + step < n && is_utf8_cont(bytes[pos + step]) {
+                step += 1u64
+            }
+            w.out.push_bytes(bytes[pos..pos + step])
+            w.line_octets += step
+            pos += step
+            continue
+        }
+        w.out.push_bytes(bytes[pos..pos + split])
+        w.line_octets += split
+        pos += split
+    }
+}
+
+/// Write a `str` with 75-octet UTF-8-safe folding.
+@inline
+pub fn FoldingWriter.write_str(mut w: FoldingWriter, s: str) {
+    let b: [u8] = s
+    w.write_utf8_bytes(b)
+}
+
+/// Write an unsigned decimal integer with folding.
+pub fn FoldingWriter.write_u64(mut w: FoldingWriter, v: u64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    tmp.push_u64(v)
+    w.write_utf8_bytes(tmp.view_of())
+}
+
+/// Write a signed decimal integer with folding.
+pub fn FoldingWriter.write_i64(mut w: FoldingWriter, v: i64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_i64(v)
+    w.write_utf8_bytes(tmp.view_of())
+}
+
+/// Controls which RFC 5545 / RFC 6350 delimiters are backslash-escaped during text serialization.
+@derive(Copy, Eq, Show)
+pub struct TextEscape {
+    pub comma: bool = true,
+    pub semicolon: bool = true,
+}
+
+/// Escape commas, semicolons, backslashes, and newlines (RFC 5545 TEXT default).
+pub fn TextEscape.all() -> TextEscape {
+    TextEscape { comma: true, semicolon: true }
+}
+
+/// Write RFC 5545 / RFC 6350 escaped text (`\\`, `\n`, and configured `,`/`;`) with 75-octet folding.
+pub fn FoldingWriter.write_escaped_text(
+    mut w: FoldingWriter,
+    text: str,
+    esc: TextEscape,
+) {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        let needs_esc: bool = (CHAR_CLASS[ch.to_u64()] & CF_TEXT_ESC) != 0u8
+            && (ch == 92u8 || ch == 10u8 || ch == 13u8 || (ch == 44u8 && esc.comma) || (ch == 59u8 && esc.semicolon))
+        if needs_esc {
+            if i > run_start {
+                w.write_utf8_bytes(b[run_start..i])
+            }
+            if ch == 92u8 {
+                w.write_atomic_ascii("\\\\")
+            } else if ch == 10u8 {
+                w.write_atomic_ascii("\\n")
+            } else if ch == 13u8 {
+                // Skip CR before LF (CRLF -> single \n); standalone CR becomes \r.
+                if i + 1u64 < n && b[i + 1u64] == 10u8 {
+                    i += 1u64
+                    w.write_atomic_ascii("\\n")
+                } else {
+                    w.write_atomic_ascii("\\r")
+                }
+            } else if ch == 44u8 {
+                w.write_atomic_ascii("\\,")
+            } else if ch == 59u8 {
+                w.write_atomic_ascii("\\;")
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < n {
+        w.write_utf8_bytes(b[run_start..n])
+    }
+}
+
+/// Write a parameter value, applying RFC 6868 encoding (`^` -> `^^`, `"` -> `^'`, `\n` -> `^n`)
+/// and quoting with `"..."` whenever `:`, `;`, `,`, `"`, `^`, or newline is present (or `force_quote`).
+pub fn FoldingWriter.write_param_value(mut w: FoldingWriter, val: str, force_quote: bool) {
+    let b: [u8] = val
+    let n: u64 = b.len()
+    let quote: bool = force_quote
+    let has_rfc6868: bool = false
+    for i in 0u64..n {
+        let ch: u8 = b[i]
+        if (CHAR_CLASS[ch.to_u64()] & CF_PARAM_QUOTE) != 0u8 {
+            quote = true
+        }
+        if ch == 94u8 || ch == 34u8 || ch == 10u8 || ch == 13u8 {
+            has_rfc6868 = true
+        }
+    }
+    if quote {
+        w.write_ascii_byte(34u8)
+    }
+    if !has_rfc6868 {
+        w.write_utf8_bytes(b)
+    } else {
+        let run_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            let ch: u8 = b[i]
+            if ch == 94u8 || ch == 34u8 || ch == 10u8 || ch == 13u8 {
+                if i > run_start {
+                    w.write_utf8_bytes(b[run_start..i])
+                }
+                if ch == 94u8 {
+                    w.write_atomic_ascii("^^")
+                } else if ch == 34u8 {
+                    w.write_atomic_ascii("^'")
+                } else if ch == 10u8 {
+                    w.write_atomic_ascii("^n")
+                } else if ch == 13u8 {
+                    if i + 1u64 < n && b[i + 1u64] == 10u8 {
+                        i += 1u64
+                    }
+                    w.write_atomic_ascii("^n")
+                }
+                run_start = i + 1u64
+            }
+            i += 1u64
+        }
+        if run_start < n {
+            w.write_utf8_bytes(b[run_start..n])
+        }
+    }
+    if quote {
+        w.write_ascii_byte(34u8)
+    }
+}
+
+/// Write `;NAME=VAL1,VAL2` for each parameter in `params`.
+pub fn FoldingWriter.write_params(mut w: FoldingWriter, params: [Parameter]) {
+    for p in params {
+        w.write_ascii_byte(59u8)
+        w.write_str(p.name)
+        w.write_ascii_byte(61u8)
+        for i in 0u64..p.values.len() {
+            if i > 0u64 {
+                w.write_ascii_byte(44u8)
+            }
+            w.write_param_value(p.values[i], false)
+        }
+    }
+}
+
+/// Write a complete `[GROUP.]NAME;PARAMS:VALUE\r\n` content line with raw (already-formatted) value.
+pub fn FoldingWriter.write_raw_property(
+    mut w: FoldingWriter,
+    group: Option<str>,
+    name: str,
+    params: [Parameter],
+    value: str,
+) {
+    if group is .Some(g) {
+        w.write_str(g)
+        w.write_ascii_byte(46u8)
+    }
+    w.write_str(name)
+    w.write_params(params)
+    w.write_ascii_byte(58u8)
+    w.write_str(value)
+    w.end_line()
+}
+
+/// Write a complete `[GROUP.]NAME;PARAMS:ESCAPED_TEXT\r\n` content line.
+pub fn FoldingWriter.write_text_property(
+    mut w: FoldingWriter,
+    group: Option<str>,
+    name: str,
+    params: [Parameter],
+    text: str,
+) {
+    if group is .Some(g) {
+        w.write_str(g)
+        w.write_ascii_byte(46u8)
+    }
+    w.write_str(name)
+    w.write_params(params)
+    w.write_ascii_byte(58u8)
+    w.write_escaped_text(text, TextEscape.all())
+    w.end_line()
+}
+
+/// Consume `w` and return the serialized UTF-8 string.
+pub fn FoldingWriter.finish(move w: FoldingWriter) -> str {
+    let FoldingWriter { out, .. } = move w
+    out.into_str_lossy()
+}

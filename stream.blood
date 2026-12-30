@@ -1,0 +1,205 @@
+/// Unified stream parser entry points (`parse_all`, `parse_icalendar`, `parse_vcard` and
+/// byte-slice / options variants) supporting multiple concatenated `VCALENDAR` and `VCARD`
+/// objects in a single pass.
+namespace calcard
+
+/// Either a parsed `ICalendar` or `VCard` yielded by the stream parser.
+@derive(Eq, Show)
+pub enum CalCard {
+    ICalendar(ICalendar),
+    VCard(VCard),
+}
+
+/// Parse all concatenated `VCALENDAR` and `VCARD` objects from raw bytes `src` using `opts`.
+pub fn parse_all_with(src: [u8], opts: ParseOptions) -> Vec<CalCard> fails { ParseError } {
+    let strict: bool = opts.mode is .Strict
+    let sc: LineScanner = scanner_new(src)
+    let out: Vec<CalCard> = []
+
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => break,
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = trim_ascii_bytes(lb[raw.val_start..raw.val_end])
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            if eq_ascii_ci_str(vb, "VCALENDAR") {
+                out.push(.ICalendar(parse_vcalendar_body(mut sc, src, opts)?))
+            } else if eq_ascii_ci_str(vb, "VCARD") {
+                out.push(.VCard(parse_vcard_body(mut sc, src, opts)?))
+            } else if !strict && eq_ascii_ci_str(vb, "VEVENT") {
+                // Lenient support for bare VEVENT fixtures (as in icalendar-rb).
+                let ev: VEvent = parse_vevent_body(mut sc, src, 1u64, opts)?
+                let cal: ICalendar = ICalendar.empty().with_event(move ev)
+                out.push(.ICalendar(cal))
+            } else if !strict && eq_ascii_ci_str(vb, "VTODO") {
+                let td: VTodo = parse_vtodo_body(mut sc, src, 1u64, opts)?
+                let cal: ICalendar = ICalendar.empty().with_todo(move td)
+                out.push(.ICalendar(cal))
+            } else if strict {
+                fail ParseError.ExpectedBegin {
+                    offset,
+                    line: line_num,
+                    expected: "VCALENDAR or VCARD",
+                    found: bytes_to_str_lossy(vb),
+                }
+            }
+        } else if strict {
+            fail ParseError.ExpectedBegin {
+                offset,
+                line: line_num,
+                expected: "VCALENDAR or VCARD",
+                found: bytes_to_str_lossy(nb),
+            }
+        }
+    }
+
+    out
+}
+
+/// Parse all concatenated `VCALENDAR` and `VCARD` objects from raw bytes with default lenient options.
+pub fn parse_all_bytes(src: [u8]) -> Vec<CalCard> fails { ParseError } {
+    parse_all_with(src, ParseOptions.default())?
+}
+
+/// Parse all concatenated `VCALENDAR` and `VCARD` objects from `str` with default lenient options.
+pub fn parse_all(input: str) -> Vec<CalCard> fails { ParseError } {
+    let b: [u8] = input
+    parse_all_with(b, ParseOptions.default())?
+}
+
+/// Parse a single `ICalendar` from raw bytes `src` using `opts`.
+pub fn parse_icalendar_with(src: [u8], opts: ParseOptions) -> ICalendar fails { ParseError } {
+    let strict: bool = opts.mode is .Strict
+    let sc: LineScanner = scanner_new(src)
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => fail ParseError.UnexpectedEof { offset: sc.pos, line: sc.line, expected: "BEGIN:VCALENDAR" },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = trim_ascii_bytes(lb[raw.val_start..raw.val_end])
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            if eq_ascii_ci_str(vb, "VCALENDAR") {
+                return parse_vcalendar_body(mut sc, src, opts)?
+            } else if !strict && eq_ascii_ci_str(vb, "VEVENT") {
+                let ev: VEvent = parse_vevent_body(mut sc, src, 1u64, opts)?
+                return ICalendar.empty().with_event(move ev)
+            } else if !strict && eq_ascii_ci_str(vb, "VTODO") {
+                let td: VTodo = parse_vtodo_body(mut sc, src, 1u64, opts)?
+                return ICalendar.empty().with_todo(move td)
+            } else {
+                fail ParseError.ExpectedBegin {
+                    offset,
+                    line: line_num,
+                    expected: "VCALENDAR",
+                    found: bytes_to_str_lossy(vb),
+                }
+            }
+        } else if strict {
+            fail ParseError.ExpectedBegin {
+                offset,
+                line: line_num,
+                expected: "VCALENDAR",
+                found: bytes_to_str_lossy(nb),
+            }
+        }
+    }
+    fail ParseError.UnexpectedEof { offset: sc.pos, line: sc.line, expected: "BEGIN:VCALENDAR" }
+}
+
+/// Parse a single `ICalendar` from raw bytes with default lenient options.
+pub fn parse_icalendar_bytes(src: [u8]) -> ICalendar fails { ParseError } {
+    parse_icalendar_with(src, ParseOptions.default())?
+}
+
+/// Parse a single `ICalendar` from `str` with default lenient options.
+pub fn parse_icalendar(input: str) -> ICalendar fails { ParseError } {
+    let b: [u8] = input
+    parse_icalendar_with(b, ParseOptions.default())?
+}
+
+/// Parse a single `VCard` from raw bytes `src` using `opts`.
+pub fn parse_vcard_with(src: [u8], opts: ParseOptions) -> VCard fails { ParseError } {
+    let strict: bool = opts.mode is .Strict
+    let sc: LineScanner = scanner_new(src)
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => fail ParseError.UnexpectedEof { offset: sc.pos, line: sc.line, expected: "BEGIN:VCARD" },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, true, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = trim_ascii_bytes(lb[raw.val_start..raw.val_end])
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            if eq_ascii_ci_str(vb, "VCARD") {
+                return parse_vcard_body(mut sc, src, opts)?
+            } else {
+                fail ParseError.ExpectedBegin {
+                    offset,
+                    line: line_num,
+                    expected: "VCARD",
+                    found: bytes_to_str_lossy(vb),
+                }
+            }
+        } else if strict {
+            fail ParseError.ExpectedBegin {
+                offset,
+                line: line_num,
+                expected: "VCARD",
+                found: bytes_to_str_lossy(nb),
+            }
+        }
+    }
+    fail ParseError.UnexpectedEof { offset: sc.pos, line: sc.line, expected: "BEGIN:VCARD" }
+}
+
+/// Parse a single `VCard` from raw bytes with default lenient options.
+pub fn parse_vcard_bytes(src: [u8]) -> VCard fails { ParseError } {
+    parse_vcard_with(src, ParseOptions.default())?
+}
+
+/// Parse a single `VCard` from `str` with default lenient options.
+pub fn parse_vcard(input: str) -> VCard fails { ParseError } {
+    let b: [u8] = input
+    parse_vcard_with(b, ParseOptions.default())?
+}

@@ -1,0 +1,92 @@
+/// Stream parser tests (multiple concatenated VCALENDAR and VCARD objects) and JSON bridge
+/// tests (`icalendar_to_json`, `vcard_to_json`, `icalendar_to_jcal`, `vcard_to_jcard`) validated
+/// against `std.json.Value.parse`.
+namespace calcard
+
+test "parse_all streams multiple concatenated VCALENDAR and VCARD objects" {
+    let stream: str = "\u{FEFF}BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alice\r\nEMAIL:alice@example.com\r\nEND:VCARD\r\n\r\n"
+    stream.push("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//1//EN\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    stream.push("BEGIN:VCARD\nVERSION:3.0\nFN:Bob\nTEL;TYPE=CELL:+55-11-99999-0000\nEND:VCARD\n")
+    stream.push("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:t1\nSUMMARY:Ship v0.1.0\nEND:VTODO\nEND:VCALENDAR\n")
+
+    let items: Vec<CalCard> = parse_all(stream)?
+    assert items.len() == 4u64
+
+    assert items[0u64] is .VCard(_)
+    assert items[1u64] is .ICalendar(_)
+    assert items[2u64] is .VCard(_)
+    assert items[3u64] is .ICalendar(_)
+
+    let .VCard(c0) = items[0u64] else { assert false; return }
+    assert c0.formatted_name() == .Some("Alice")
+
+    let .ICalendar(cal1) = items[1u64] else { assert false; return }
+    assert cal1.components.len() == 1u64
+
+    let .VCard(c2) = items[2u64] else { assert false; return }
+    assert c2.version == .V3_0
+    assert c2.formatted_name() == .Some("Bob")
+
+    let .ICalendar(cal3) = items[3u64] else { assert false; return }
+    assert cal3.components[0u64] is .Todo(_)
+}
+
+test "parse_all handles empty input and strict unexpected top-level line" {
+    let empty: Vec<CalCard> = parse_all("")?
+    assert empty.len() == 0u64
+
+    let bad: Result<Vec<CalCard>, ParseError> = try parse_all_with("FOO:BAR\r\n", ParseOptions.strict())
+    assert bad is .Err(.ExpectedBegin { .. })
+}
+
+test "icalendar_to_json and icalendar_to_jcal emit valid RFC 8259 JSON with expected structure" {
+    let ev: VEvent = VEvent.new("json-ev-1")
+        .with_summary("Sprint \"Review\" & Planning\nQ1")
+        .with_dtstart(.DateTime(DateTime.with_tzid(2026u16, 12u8, 30u8, 15u8, 0u8, 0u8, "America/Sao_Paulo")))
+        .with_duration(Duration.minutes(45u32))
+        .with_status(.Confirmed)
+        .with_transp(.Opaque)
+        .with_geo(Geo.new(-23.55, -46.63))
+        .with_rrule(Recur.new(.Weekly).with_interval(2u32).with_byday([WeekdayNum.plain(.Wednesday)]))
+        .with_organizer(Organizer.new("mailto:lead@example.com").with_cn("Tech Lead"))
+        .with_attendee(Attendee.new("mailto:dev@example.com").with_cn("Dev").with_partstat(.Accepted).with_rsvp(true))
+        .with_alarm(VAlarm.display("Starts in 10m", Trigger.before_start(Duration.minutes(10u32))))
+    let cal: ICalendar = ICalendar.new()
+        .with_name("Engineering")
+        .with_event(move ev)
+
+    let json_str: str = icalendar_to_json(cal)
+    let doc: std.json.Value = std.json.Value.parse(json_str)?
+    assert doc.get_view("@type") is .Some(.Str("Calendar"))
+    assert doc.get_view("version") is .Some(.Str("2.0"))
+    assert doc.get_view("name") is .Some(.Str("Engineering"))
+
+    let jcal_str: str = icalendar_to_jcal(cal)
+    let jdoc: std.json.Value = std.json.Value.parse(jcal_str)?
+    assert jdoc.at_view(0u64) is .Some(.Str("vcalendar"))
+}
+
+test "vcard_to_json, vcard_to_jcard, and calcard_to_json emit valid RFC 8259 JSON" {
+    let card: VCard = VCard.v4("Maria \"M\" Souza")
+        .with_n(StructuredName.simple("Souza", "Maria"))
+        .with_email(TypedText.new("maria@example.com").with_type("work").with_pref(1u8).with_group("item1"))
+        .with_adr(StructuredAddress.new().with_street("Rua A, 10").with_locality("Curitiba").with_region("PR").with_country("Brasil"))
+        .with_org(["Acme Corp", "R&D"])
+        .with_bday(VCardDateEntry.from_partial(PartialDateTime { month: .Some(5u8), day: .Some(20u8) }))
+        .with_gender(VCardGender.new(.Some(.Female), .None))
+        .with_uid("urn:uuid:maria-01")
+
+    let json_str: str = vcard_to_json(card)
+    let doc: std.json.Value = std.json.Value.parse(json_str)?
+    assert doc.get_view("@type") is .Some(.Str("Card"))
+    assert doc.get_view("version") is .Some(.Str("4.0"))
+    assert doc.get_view("fullName") is .Some(.Str("Maria \"M\" Souza"))
+    assert doc.get_view("uid") is .Some(.Str("urn:uuid:maria-01"))
+
+    let jcard_str: str = vcard_to_jcard(card)
+    let jdoc: std.json.Value = std.json.Value.parse(jcard_str)?
+    assert jdoc.at_view(0u64) is .Some(.Str("vcard"))
+
+    let via_enum: str = calcard_to_json(.VCard(card))
+    assert via_enum == json_str
+}

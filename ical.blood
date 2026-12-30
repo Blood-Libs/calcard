@@ -1,0 +1,2976 @@
+/// Complete RFC 5545 + RFC 7986 iCalendar model, parser, fluent builder, and 75-octet folding
+/// serializer (`VCALENDAR`, `VEVENT`, `VTODO`, `VJOURNAL`, `VFREEBUSY`, `VTIMEZONE`, `VALARM`,
+/// and custom `Other` components).
+namespace calcard
+
+/// RFC 5545 `CAL-ADDRESS` URI (typically `mailto:user@example.com`).
+@derive(Eq, Show)
+pub struct CalAddress {
+    pub uri: str,
+}
+
+/// Construct a `CalAddress` from any calendar URI string.
+pub fn CalAddress.new(uri: str) -> CalAddress {
+    CalAddress { uri: uri.clone() }
+}
+
+/// Construct a `mailto:` `CalAddress` from an e-mail address (avoiding double `mailto:` prefix).
+pub fn CalAddress.mailto(email: str) -> CalAddress {
+    let b: [u8] = email
+    if starts_with_ascii_ci(b, "mailto:") {
+        CalAddress { uri: email.clone() }
+    } else {
+        CalAddress { uri: "mailto:${email}" }
+    }
+}
+
+/// Extract the bare e-mail address if `addr.uri` starts with `mailto:` (case-insensitive).
+pub fn CalAddress.email(addr: CalAddress) -> Option<str> {
+    let b: [u8] = addr.uri
+    if starts_with_ascii_ci(b, "mailto:") {
+        .Some(bytes_to_str_lossy(b[7u64..b.len()]))
+    } else {
+        .None
+    }
+}
+
+/// RFC 5545 `STATUS` values across `VEVENT`, `VTODO`, and `VJOURNAL`.
+@derive(Eq, Show)
+pub enum Status {
+    Tentative,
+    Confirmed,
+    Cancelled,
+    NeedsAction,
+    Completed,
+    InProcess,
+    Draft,
+    Final,
+    Other(str),
+}
+
+/// Parse an RFC 5545 `STATUS` value case-insensitively from bytes.
+pub fn Status.parse_bytes(bytes: [u8]) -> Status {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "CONFIRMED") { return .Confirmed }
+    if eq_ascii_ci_str(s, "TENTATIVE") { return .Tentative }
+    if eq_ascii_ci_str(s, "CANCELLED") { return .Cancelled }
+    if eq_ascii_ci_str(s, "NEEDS-ACTION") { return .NeedsAction }
+    if eq_ascii_ci_str(s, "COMPLETED") { return .Completed }
+    if eq_ascii_ci_str(s, "IN-PROCESS") { return .InProcess }
+    if eq_ascii_ci_str(s, "DRAFT") { return .Draft }
+    if eq_ascii_ci_str(s, "FINAL") { return .Final }
+    .Other(bytes_to_str_lossy(s))
+}
+
+/// Canonical RFC 5545 `STATUS` keyword.
+pub fn Status.to_ics(st: Status) -> str {
+    match st {
+        .Tentative => "TENTATIVE",
+        .Confirmed => "CONFIRMED",
+        .Cancelled => "CANCELLED",
+        .NeedsAction => "NEEDS-ACTION",
+        .Completed => "COMPLETED",
+        .InProcess => "IN-PROCESS",
+        .Draft => "DRAFT",
+        .Final => "FINAL",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 5545 `TRANSP` (time transparency for free/busy searches).
+@derive(Copy, Eq, Show)
+pub enum Transp {
+    Opaque,
+    Transparent,
+}
+
+/// Parse `OPAQUE` / `TRANSPARENT` case-insensitively from bytes.
+pub fn Transp.parse_bytes(bytes: [u8]) -> Option<Transp> {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "OPAQUE") { return .Some(.Opaque) }
+    if eq_ascii_ci_str(s, "TRANSPARENT") { return .Some(.Transparent) }
+    .None
+}
+
+/// Canonical RFC 5545 `TRANSP` token.
+pub fn Transp.to_ics(t: Transp) -> str {
+    match t {
+        .Opaque => "OPAQUE",
+        .Transparent => "TRANSPARENT",
+    }
+}
+
+/// RFC 5545 `CLASS` (access classification).
+@derive(Eq, Show)
+pub enum Classification {
+    Public,
+    Private,
+    Confidential,
+    Other(str),
+}
+
+/// Parse `PUBLIC`, `PRIVATE`, `CONFIDENTIAL`, or custom classification from bytes.
+pub fn Classification.parse_bytes(bytes: [u8]) -> Classification {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "PUBLIC") { return .Public }
+    if eq_ascii_ci_str(s, "PRIVATE") { return .Private }
+    if eq_ascii_ci_str(s, "CONFIDENTIAL") { return .Confidential }
+    .Other(bytes_to_str_lossy(s))
+}
+
+/// Canonical RFC 5545 `CLASS` value.
+pub fn Classification.to_ics(c: Classification) -> str {
+    match c {
+        .Public => "PUBLIC",
+        .Private => "PRIVATE",
+        .Confidential => "CONFIDENTIAL",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 5545 `VALARM` `ACTION` value.
+@derive(Eq, Show)
+pub enum Action {
+    Audio,
+    Display,
+    Email,
+    Other(str),
+}
+
+/// Parse an alarm `ACTION` from bytes.
+pub fn Action.parse_bytes(bytes: [u8]) -> Action {
+    let s: [u8] = trim_ascii_bytes(bytes)
+    if eq_ascii_ci_str(s, "DISPLAY") { return .Display }
+    if eq_ascii_ci_str(s, "AUDIO") { return .Audio }
+    if eq_ascii_ci_str(s, "EMAIL") { return .Email }
+    .Other(bytes_to_str_lossy(s))
+}
+
+/// Canonical RFC 5545 `ACTION` token.
+pub fn Action.to_ics(a: Action) -> str {
+    match a {
+        .Audio => "AUDIO",
+        .Display => "DISPLAY",
+        .Email => "EMAIL",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// Whether a relative `TRIGGER` is measured from the `START` or `END` of the parent component.
+@derive(Copy, Eq, Show)
+pub enum TriggerRelated {
+    Start,
+    End,
+}
+
+/// RFC 5545 `VALARM` `TRIGGER` (relative duration or absolute UTC `DATE-TIME`).
+@derive(Eq, Show)
+pub enum Trigger {
+    Relative { pub duration: Duration, pub related: TriggerRelated },
+    Absolute(DateTime),
+}
+
+/// Create a relative trigger occurring `duration` before the event/todo start.
+pub fn Trigger.before_start(duration: Duration) -> Trigger {
+    .Relative { duration: duration.negated(), related: .Start }
+}
+
+/// Create a relative trigger occurring `duration` after the event/todo start.
+pub fn Trigger.after_start(duration: Duration) -> Trigger {
+    .Relative { duration, related: .Start }
+}
+
+/// Create a relative trigger occurring `duration` before the event/todo end.
+pub fn Trigger.before_end(duration: Duration) -> Trigger {
+    .Relative { duration: duration.negated(), related: .End }
+}
+
+/// Create a relative trigger occurring `duration` after the event/todo end.
+pub fn Trigger.after_end(duration: Duration) -> Trigger {
+    .Relative { duration, related: .End }
+}
+
+/// Create an absolute UTC `TRIGGER;VALUE=DATE-TIME:...`.
+pub fn Trigger.at(move dt: DateTime) -> Trigger {
+    .Absolute(dt)
+}
+
+/// RFC 5545 `ATTACH` / RFC 7986 `IMAGE` value (either a URI reference or Base64 inline binary).
+@derive(Eq, Show)
+pub enum Attachment {
+    Uri {
+        pub uri: str,
+        pub fmttype: Option<str> = .None,
+        pub filename: Option<str> = .None,
+        pub params: Vec<Parameter> = [],
+    },
+    Binary {
+        pub data: Binary,
+        pub fmttype: Option<str> = .None,
+        pub filename: Option<str> = .None,
+        pub params: Vec<Parameter> = [],
+    },
+}
+
+/// Construct a URI attachment.
+pub fn Attachment.uri(uri: str) -> Attachment {
+    .Uri { uri: uri.clone() }
+}
+
+/// Construct an inline Base64 binary attachment.
+pub fn Attachment.binary(move data: Binary, fmttype: Option<str>) -> Attachment {
+    let ft: Option<str> = match fmttype {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    .Binary { data, fmttype: ft }
+}
+
+/// RFC 5545 `CUTYPE` parameter values for `ATTENDEE`.
+@derive(Eq, Show)
+pub enum CalendarUserType {
+    Individual,
+    Group,
+    Resource,
+    Room,
+    Unknown,
+    Other(str),
+}
+
+/// Parse a `CUTYPE` value case-insensitively.
+pub fn CalendarUserType.parse(s: str) -> CalendarUserType {
+    let b: [u8] = s
+    let t: [u8] = trim_ascii_bytes(b)
+    if eq_ascii_ci_str(t, "INDIVIDUAL") { return .Individual }
+    if eq_ascii_ci_str(t, "GROUP") { return .Group }
+    if eq_ascii_ci_str(t, "RESOURCE") { return .Resource }
+    if eq_ascii_ci_str(t, "ROOM") { return .Room }
+    if eq_ascii_ci_str(t, "UNKNOWN") { return .Unknown }
+    .Other(s.clone())
+}
+
+/// Canonical RFC 5545 `CUTYPE` token.
+pub fn CalendarUserType.to_ics(ct: CalendarUserType) -> str {
+    match ct {
+        .Individual => "INDIVIDUAL",
+        .Group => "GROUP",
+        .Resource => "RESOURCE",
+        .Room => "ROOM",
+        .Unknown => "UNKNOWN",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 5545 `ROLE` parameter values for `ATTENDEE`.
+@derive(Eq, Show)
+pub enum ParticipationRole {
+    Chair,
+    ReqParticipant,
+    OptParticipant,
+    NonParticipant,
+    Other(str),
+}
+
+/// Parse a `ROLE` value case-insensitively.
+pub fn ParticipationRole.parse(s: str) -> ParticipationRole {
+    let b: [u8] = s
+    let t: [u8] = trim_ascii_bytes(b)
+    if eq_ascii_ci_str(t, "REQ-PARTICIPANT") { return .ReqParticipant }
+    if eq_ascii_ci_str(t, "OPT-PARTICIPANT") { return .OptParticipant }
+    if eq_ascii_ci_str(t, "CHAIR") { return .Chair }
+    if eq_ascii_ci_str(t, "NON-PARTICIPANT") { return .NonParticipant }
+    .Other(s.clone())
+}
+
+/// Canonical RFC 5545 `ROLE` token.
+pub fn ParticipationRole.to_ics(r: ParticipationRole) -> str {
+    match r {
+        .Chair => "CHAIR",
+        .ReqParticipant => "REQ-PARTICIPANT",
+        .OptParticipant => "OPT-PARTICIPANT",
+        .NonParticipant => "NON-PARTICIPANT",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 5545 `PARTSTAT` parameter values for `ATTENDEE`.
+@derive(Eq, Show)
+pub enum ParticipationStatus {
+    NeedsAction,
+    Accepted,
+    Declined,
+    Tentative,
+    Delegated,
+    Completed,
+    InProcess,
+    Other(str),
+}
+
+/// Parse a `PARTSTAT` value case-insensitively.
+pub fn ParticipationStatus.parse(s: str) -> ParticipationStatus {
+    let b: [u8] = s
+    let t: [u8] = trim_ascii_bytes(b)
+    if eq_ascii_ci_str(t, "NEEDS-ACTION") { return .NeedsAction }
+    if eq_ascii_ci_str(t, "ACCEPTED") { return .Accepted }
+    if eq_ascii_ci_str(t, "DECLINED") { return .Declined }
+    if eq_ascii_ci_str(t, "TENTATIVE") { return .Tentative }
+    if eq_ascii_ci_str(t, "DELEGATED") { return .Delegated }
+    if eq_ascii_ci_str(t, "COMPLETED") { return .Completed }
+    if eq_ascii_ci_str(t, "IN-PROCESS") { return .InProcess }
+    .Other(s.clone())
+}
+
+/// Canonical RFC 5545 `PARTSTAT` token.
+pub fn ParticipationStatus.to_ics(ps: ParticipationStatus) -> str {
+    match ps {
+        .NeedsAction => "NEEDS-ACTION",
+        .Accepted => "ACCEPTED",
+        .Declined => "DECLINED",
+        .Tentative => "TENTATIVE",
+        .Delegated => "DELEGATED",
+        .Completed => "COMPLETED",
+        .InProcess => "IN-PROCESS",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// RFC 5545 `ATTENDEE` with typed parameters (`CN`, `CUTYPE`, `ROLE`, `PARTSTAT`, `RSVP`,
+/// `MEMBER`, `DELEGATED-TO`, `DELEGATED-FROM`, `SENT-BY`, `DIR`, `LANGUAGE`, plus extra params).
+@derive(Eq, Show)
+pub struct Attendee {
+    pub address: CalAddress,
+    pub cn: Option<str> = .None,
+    pub cutype: Option<CalendarUserType> = .None,
+    pub role: Option<ParticipationRole> = .None,
+    pub partstat: Option<ParticipationStatus> = .None,
+    pub rsvp: Option<bool> = .None,
+    pub delegated_to: Vec<str> = [],
+    pub delegated_from: Vec<str> = [],
+    pub member: Vec<str> = [],
+    pub sent_by: Option<str> = .None,
+    pub dir: Option<str> = .None,
+    pub language: Option<str> = .None,
+    pub params: Vec<Parameter> = [],
+}
+
+/// Construct an `Attendee` for a calendar address URI (e.g. `"mailto:alice@example.com"`).
+pub fn Attendee.new(uri: str) -> Attendee {
+    Attendee { address: CalAddress.new(uri) }
+}
+
+/// Set `CN` (common name) on `att`.
+pub fn Attendee.with_cn(move att: Attendee, cn: str) -> Attendee {
+    let a: Attendee = move att
+    a.cn = .Some(cn.clone())
+    a
+}
+
+/// Set `CUTYPE` on `att`.
+pub fn Attendee.with_cutype(move att: Attendee, move cutype: CalendarUserType) -> Attendee {
+    let a: Attendee = move att
+    a.cutype = .Some(cutype)
+    a
+}
+
+/// Set `ROLE` on `att`.
+pub fn Attendee.with_role(move att: Attendee, move role: ParticipationRole) -> Attendee {
+    let a: Attendee = move att
+    a.role = .Some(role)
+    a
+}
+
+/// Set `PARTSTAT` on `att`.
+pub fn Attendee.with_partstat(move att: Attendee, move partstat: ParticipationStatus) -> Attendee {
+    let a: Attendee = move att
+    a.partstat = .Some(partstat)
+    a
+}
+
+/// Set `RSVP` on `att`.
+pub fn Attendee.with_rsvp(move att: Attendee, rsvp: bool) -> Attendee {
+    let a: Attendee = move att
+    a.rsvp = .Some(rsvp)
+    a
+}
+
+/// Append a `MEMBER` URI to `att`.
+pub fn Attendee.with_member(move att: Attendee, member_uri: str) -> Attendee {
+    let a: Attendee = move att
+    a.member.push(member_uri.clone())
+    a
+}
+
+/// Append a `DELEGATED-TO` URI to `att`.
+pub fn Attendee.with_delegated_to(move att: Attendee, uri: str) -> Attendee {
+    let a: Attendee = move att
+    a.delegated_to.push(uri.clone())
+    a
+}
+
+/// Append a `DELEGATED-FROM` URI to `att`.
+pub fn Attendee.with_delegated_from(move att: Attendee, uri: str) -> Attendee {
+    let a: Attendee = move att
+    a.delegated_from.push(uri.clone())
+    a
+}
+
+/// Set `SENT-BY` on `att`.
+pub fn Attendee.with_sent_by(move att: Attendee, uri: str) -> Attendee {
+    let a: Attendee = move att
+    a.sent_by = .Some(uri.clone())
+    a
+}
+
+/// Set `DIR` on `att`.
+pub fn Attendee.with_dir(move att: Attendee, uri: str) -> Attendee {
+    let a: Attendee = move att
+    a.dir = .Some(uri.clone())
+    a
+}
+
+/// Set `LANGUAGE` on `att`.
+pub fn Attendee.with_language(move att: Attendee, lang: str) -> Attendee {
+    let a: Attendee = move att
+    a.language = .Some(lang.clone())
+    a
+}
+
+/// RFC 5545 `ORGANIZER` with typed parameters (`CN`, `DIR`, `SENT-BY`, `LANGUAGE`, extras).
+@derive(Eq, Show)
+pub struct Organizer {
+    pub address: CalAddress,
+    pub cn: Option<str> = .None,
+    pub dir: Option<str> = .None,
+    pub sent_by: Option<str> = .None,
+    pub language: Option<str> = .None,
+    pub params: Vec<Parameter> = [],
+}
+
+/// Construct an `Organizer` from a calendar address URI.
+pub fn Organizer.new(uri: str) -> Organizer {
+    Organizer { address: CalAddress.new(uri) }
+}
+
+/// Set `CN` on `org`.
+pub fn Organizer.with_cn(move org: Organizer, cn: str) -> Organizer {
+    let o: Organizer = move org
+    o.cn = .Some(cn.clone())
+    o
+}
+
+/// Set `DIR` on `org`.
+pub fn Organizer.with_dir(move org: Organizer, dir: str) -> Organizer {
+    let o: Organizer = move org
+    o.dir = .Some(dir.clone())
+    o
+}
+
+/// Set `SENT-BY` on `org`.
+pub fn Organizer.with_sent_by(move org: Organizer, sent_by: str) -> Organizer {
+    let o: Organizer = move org
+    o.sent_by = .Some(sent_by.clone())
+    o
+}
+
+/// Set `LANGUAGE` on `org`.
+pub fn Organizer.with_language(move org: Organizer, lang: str) -> Organizer {
+    let o: Organizer = move org
+    o.language = .Some(lang.clone())
+    o
+}
+
+/// RFC 5545 `RELATED-TO` property linking components by UID and relationship type.
+@derive(Eq, Show)
+pub struct RelatedTo {
+    pub uid: str,
+    pub reltype: Option<str> = .None,
+    pub params: Vec<Parameter> = [],
+}
+
+/// RFC 5545 `RDATE` element (`DATE`, `DATE-TIME`, or `PERIOD`).
+@derive(Eq, Show)
+pub enum RDateValue {
+    Date(Date),
+    DateTime(DateTime),
+    Period(Period),
+}
+
+/// RFC 5545 `FBTYPE` free/busy time type.
+@derive(Eq, Show)
+pub enum FreeBusyType {
+    Free,
+    Busy,
+    BusyUnavailable,
+    BusyTentative,
+    Other(str),
+}
+
+/// Parse an `FBTYPE` token case-insensitively.
+pub fn FreeBusyType.parse(s: str) -> FreeBusyType {
+    let b: [u8] = s
+    let t: [u8] = trim_ascii_bytes(b)
+    if eq_ascii_ci_str(t, "FREE") { return .Free }
+    if eq_ascii_ci_str(t, "BUSY") { return .Busy }
+    if eq_ascii_ci_str(t, "BUSY-UNAVAILABLE") { return .BusyUnavailable }
+    if eq_ascii_ci_str(t, "BUSY-TENTATIVE") { return .BusyTentative }
+    .Other(s.clone())
+}
+
+/// Canonical RFC 5545 `FBTYPE` token.
+pub fn FreeBusyType.to_ics(fb: FreeBusyType) -> str {
+    match fb {
+        .Free => "FREE",
+        .Busy => "BUSY",
+        .BusyUnavailable => "BUSY-UNAVAILABLE",
+        .BusyTentative => "BUSY-TENTATIVE",
+        .Other(s) => s.clone(),
+    }
+}
+
+/// A single `FREEBUSY` property entry with its `FBTYPE` and list of `Period` values.
+@derive(Eq, Show)
+pub struct FreeBusyEntry {
+    pub fbtype: FreeBusyType,
+    pub periods: Vec<Period>,
+    pub params: Vec<Parameter> = [],
+}
+
+/// RFC 5545 `VALARM` component (`AUDIO`, `DISPLAY`, `EMAIL`, or custom).
+@derive(Eq, Show)
+pub struct VAlarm {
+    pub action: Action,
+    pub trigger: Trigger,
+    pub duration: Option<Duration> = .None,
+    pub repeat: Option<u32> = .None,
+    pub description: Option<str> = .None,
+    pub summary: Option<str> = .None,
+    pub attendees: Vec<Attendee> = [],
+    pub attach: Option<Attachment> = .None,
+    pub uid: Option<str> = .None,
+    pub acknowledged: Option<DateTime> = .None,
+    pub properties: Vec<Property> = [],
+}
+
+/// Create a `DISPLAY` alarm with a message and trigger.
+pub fn VAlarm.display(description: str, move trigger: Trigger) -> VAlarm {
+    VAlarm { action: .Display, trigger, description: .Some(description.clone()) }
+}
+
+/// Create an `AUDIO` alarm with a trigger.
+pub fn VAlarm.audio(move trigger: Trigger) -> VAlarm {
+    VAlarm { action: .Audio, trigger }
+}
+
+/// Create an `EMAIL` alarm with summary, description, and trigger.
+pub fn VAlarm.email(summary: str, description: str, move trigger: Trigger) -> VAlarm {
+    VAlarm {
+        action: .Email,
+        trigger,
+        summary: .Some(summary.clone()),
+        description: .Some(description.clone()),
+    }
+}
+
+/// Set `REPEAT` count and `DURATION` interval together on `alarm`.
+pub fn VAlarm.with_repeat(move alarm: VAlarm, repeat: u32, duration: Duration) -> VAlarm {
+    let a: VAlarm = move alarm
+    a.repeat = .Some(repeat)
+    a.duration = .Some(duration)
+    a
+}
+
+/// Attach media/sound to `alarm`.
+pub fn VAlarm.with_attach(move alarm: VAlarm, move attach: Attachment) -> VAlarm {
+    let a: VAlarm = move alarm
+    a.attach = .Some(attach)
+    a
+}
+
+/// Add an attendee (email recipient) to `alarm`.
+pub fn VAlarm.with_attendee(move alarm: VAlarm, move attendee: Attendee) -> VAlarm {
+    let a: VAlarm = move alarm
+    a.attendees.push(attendee)
+    a
+}
+
+/// Set `UID` on `alarm` (RFC 9074).
+pub fn VAlarm.with_uid(move alarm: VAlarm, uid: str) -> VAlarm {
+    let a: VAlarm = move alarm
+    a.uid = .Some(uid.clone())
+    a
+}
+
+/// A `STANDARD` or `DAYLIGHT` sub-component inside `VTIMEZONE`.
+@derive(Eq, Show)
+pub struct TimezoneObservance {
+    pub dtstart: DateTime,
+    pub tzoffsetfrom: UtcOffset,
+    pub tzoffsetto: UtcOffset,
+    pub tznames: Vec<str> = [],
+    pub rrule: Vec<Recur> = [],
+    pub rdate: Vec<DateOrDateTime> = [],
+    pub comments: Vec<str> = [],
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `TimezoneObservance` (`STANDARD` or `DAYLIGHT`).
+pub fn TimezoneObservance.new(
+    move dtstart: DateTime,
+    tzoffsetfrom: UtcOffset,
+    tzoffsetto: UtcOffset,
+) -> TimezoneObservance {
+    TimezoneObservance { dtstart, tzoffsetfrom, tzoffsetto }
+}
+
+/// Add a `TZNAME` (e.g. `"EST"`, `"EDT"`, `"BRT"`) to `obs`.
+pub fn TimezoneObservance.with_tzname(move obs: TimezoneObservance, name: str) -> TimezoneObservance {
+    let o: TimezoneObservance = move obs
+    o.tznames.push(name.clone())
+    o
+}
+
+/// Add an `RRULE` to `obs`.
+pub fn TimezoneObservance.with_rrule(move obs: TimezoneObservance, move rule: Recur) -> TimezoneObservance {
+    let o: TimezoneObservance = move obs
+    o.rrule.push(rule)
+    o
+}
+
+/// Add an `RDATE` to `obs`.
+pub fn TimezoneObservance.with_rdate(move obs: TimezoneObservance, move dt: DateOrDateTime) -> TimezoneObservance {
+    let o: TimezoneObservance = move obs
+    o.rdate.push(dt)
+    o
+}
+
+/// RFC 5545 `VTIMEZONE` component.
+@derive(Eq, Show)
+pub struct VTimezone {
+    pub tzid: str,
+    pub last_modified: Option<DateTime> = .None,
+    pub tzurl: Option<str> = .None,
+    pub standard: Vec<TimezoneObservance> = [],
+    pub daylight: Vec<TimezoneObservance> = [],
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `VTimezone` for `tzid`.
+pub fn VTimezone.new(tzid: str) -> VTimezone {
+    VTimezone { tzid: tzid.clone() }
+}
+
+/// Set `TZURL` on `tz`.
+pub fn VTimezone.with_tzurl(move tz: VTimezone, url: str) -> VTimezone {
+    let t: VTimezone = move tz
+    t.tzurl = .Some(url.clone())
+    t
+}
+
+/// Append a `STANDARD` observance to `tz`.
+pub fn VTimezone.with_standard(move tz: VTimezone, move obs: TimezoneObservance) -> VTimezone {
+    let t: VTimezone = move tz
+    t.standard.push(obs)
+    t
+}
+
+/// Append a `DAYLIGHT` observance to `tz`.
+pub fn VTimezone.with_daylight(move tz: VTimezone, move obs: TimezoneObservance) -> VTimezone {
+    let t: VTimezone = move tz
+    t.daylight.push(obs)
+    t
+}
+
+/// RFC 5545 `VFREEBUSY` component.
+@derive(Eq, Show)
+pub struct VFreeBusy {
+    pub uid: Option<str> = .None,
+    pub dtstamp: Option<DateTime> = .None,
+    pub dtstart: Option<DateTime> = .None,
+    pub dtend: Option<DateTime> = .None,
+    pub organizer: Option<Organizer> = .None,
+    pub attendees: Vec<Attendee> = [],
+    pub contact: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub freebusy: Vec<FreeBusyEntry> = [],
+    pub comments: Vec<str> = [],
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `VFreeBusy` with a `UID`.
+pub fn VFreeBusy.new(uid: str) -> VFreeBusy {
+    VFreeBusy { uid: .Some(uid.clone()) }
+}
+
+/// Set `DTSTART` on `fb`.
+pub fn VFreeBusy.with_dtstart(move fb: VFreeBusy, move dt: DateTime) -> VFreeBusy {
+    let f: VFreeBusy = move fb
+    f.dtstart = .Some(dt)
+    f
+}
+
+/// Set `DTEND` on `fb`.
+pub fn VFreeBusy.with_dtend(move fb: VFreeBusy, move dt: DateTime) -> VFreeBusy {
+    let f: VFreeBusy = move fb
+    f.dtend = .Some(dt)
+    f
+}
+
+/// Append a `FREEBUSY` entry to `fb`.
+pub fn VFreeBusy.with_freebusy(move fb: VFreeBusy, move entry: FreeBusyEntry) -> VFreeBusy {
+    let f: VFreeBusy = move fb
+    f.freebusy.push(entry)
+    f
+}
+
+/// RFC 5545 `VJOURNAL` component.
+@derive(Eq, Show)
+pub struct VJournal {
+    pub uid: Option<str> = .None,
+    pub dtstamp: Option<DateTime> = .None,
+    pub dtstart: Option<DateOrDateTime> = .None,
+    pub summary: Option<str> = .None,
+    pub descriptions: Vec<str> = [],
+    pub url: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub class: Option<Classification> = .None,
+    pub sequence: Option<u32> = .None,
+    pub created: Option<DateTime> = .None,
+    pub last_modified: Option<DateTime> = .None,
+    pub recurrence_id: Option<DateOrDateTime> = .None,
+    pub rrule: Vec<Recur> = [],
+    pub rdate: Vec<RDateValue> = [],
+    pub exdate: Vec<DateOrDateTime> = [],
+    pub organizer: Option<Organizer> = .None,
+    pub attendees: Vec<Attendee> = [],
+    pub categories: Vec<str> = [],
+    pub comments: Vec<str> = [],
+    pub contacts: Vec<str> = [],
+    pub related_to: Vec<RelatedTo> = [],
+    pub attachments: Vec<Attachment> = [],
+    pub color: Option<str> = .None,
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `VJournal` with a `UID`.
+pub fn VJournal.new(uid: str) -> VJournal {
+    VJournal { uid: .Some(uid.clone()) }
+}
+
+/// Set `SUMMARY` on `j`.
+pub fn VJournal.with_summary(move j: VJournal, summary: str) -> VJournal {
+    let out: VJournal = move j
+    out.summary = .Some(summary.clone())
+    out
+}
+
+/// Append a `DESCRIPTION` entry to `j`.
+pub fn VJournal.with_description(move j: VJournal, desc: str) -> VJournal {
+    let out: VJournal = move j
+    out.descriptions.push(desc.clone())
+    out
+}
+
+/// Set `DTSTART` on `j`.
+pub fn VJournal.with_dtstart(move j: VJournal, move dt: DateOrDateTime) -> VJournal {
+    let out: VJournal = move j
+    out.dtstart = .Some(dt)
+    out
+}
+
+/// Set `STATUS` on `j`.
+pub fn VJournal.with_status(move j: VJournal, move status: Status) -> VJournal {
+    let out: VJournal = move j
+    out.status = .Some(status)
+    out
+}
+
+/// RFC 5545 `VTODO` component.
+@derive(Eq, Show)
+pub struct VTodo {
+    pub uid: Option<str> = .None,
+    pub dtstamp: Option<DateTime> = .None,
+    pub dtstart: Option<DateOrDateTime> = .None,
+    pub due: Option<DateOrDateTime> = .None,
+    pub completed: Option<DateTime> = .None,
+    pub duration: Option<Duration> = .None,
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub location: Option<str> = .None,
+    pub geo: Option<Geo> = .None,
+    pub url: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub class: Option<Classification> = .None,
+    pub priority: Option<u8> = .None,
+    pub percent_complete: Option<u8> = .None,
+    pub sequence: Option<u32> = .None,
+    pub created: Option<DateTime> = .None,
+    pub last_modified: Option<DateTime> = .None,
+    pub recurrence_id: Option<DateOrDateTime> = .None,
+    pub rrule: Vec<Recur> = [],
+    pub rdate: Vec<RDateValue> = [],
+    pub exdate: Vec<DateOrDateTime> = [],
+    pub organizer: Option<Organizer> = .None,
+    pub attendees: Vec<Attendee> = [],
+    pub categories: Vec<str> = [],
+    pub comments: Vec<str> = [],
+    pub contacts: Vec<str> = [],
+    pub resources: Vec<str> = [],
+    pub related_to: Vec<RelatedTo> = [],
+    pub attachments: Vec<Attachment> = [],
+    pub color: Option<str> = .None,
+    pub alarms: Vec<VAlarm> = [],
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `VTodo` with a `UID`.
+pub fn VTodo.new(uid: str) -> VTodo {
+    VTodo { uid: .Some(uid.clone()) }
+}
+
+/// Set `SUMMARY` on `t`.
+pub fn VTodo.with_summary(move t: VTodo, summary: str) -> VTodo {
+    let out: VTodo = move t
+    out.summary = .Some(summary.clone())
+    out
+}
+
+/// Set `DESCRIPTION` on `t`.
+pub fn VTodo.with_description(move t: VTodo, description: str) -> VTodo {
+    let out: VTodo = move t
+    out.description = .Some(description.clone())
+    out
+}
+
+/// Set `DTSTART` on `t`.
+pub fn VTodo.with_dtstart(move t: VTodo, move dt: DateOrDateTime) -> VTodo {
+    let out: VTodo = move t
+    out.dtstart = .Some(dt)
+    out
+}
+
+/// Set `DUE` on `t`.
+pub fn VTodo.with_due(move t: VTodo, move dt: DateOrDateTime) -> VTodo {
+    let out: VTodo = move t
+    out.due = .Some(dt)
+    out
+}
+
+/// Set `STATUS` on `t`.
+pub fn VTodo.with_status(move t: VTodo, move status: Status) -> VTodo {
+    let out: VTodo = move t
+    out.status = .Some(status)
+    out
+}
+
+/// Set `PRIORITY` (0..=9) on `t`.
+pub fn VTodo.with_priority(move t: VTodo, priority: u8) -> VTodo {
+    let out: VTodo = move t
+    out.priority = .Some(priority)
+    out
+}
+
+/// Set `PERCENT-COMPLETE` (0..=100) on `t`.
+pub fn VTodo.with_percent_complete(move t: VTodo, pct: u8) -> VTodo {
+    let out: VTodo = move t
+    out.percent_complete = .Some(pct)
+    out
+}
+
+/// Attach a `VAlarm` to `t`.
+pub fn VTodo.with_alarm(move t: VTodo, move alarm: VAlarm) -> VTodo {
+    let out: VTodo = move t
+    out.alarms.push(alarm)
+    out
+}
+
+/// RFC 5545 + RFC 7986 `VEVENT` component.
+@derive(Eq, Show)
+pub struct VEvent {
+    pub uid: Option<str> = .None,
+    pub dtstamp: Option<DateTime> = .None,
+    pub dtstart: Option<DateOrDateTime> = .None,
+    pub dtend: Option<DateOrDateTime> = .None,
+    pub duration: Option<Duration> = .None,
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub location: Option<str> = .None,
+    pub geo: Option<Geo> = .None,
+    pub url: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub transp: Option<Transp> = .None,
+    pub class: Option<Classification> = .None,
+    pub priority: Option<u8> = .None,
+    pub sequence: Option<u32> = .None,
+    pub created: Option<DateTime> = .None,
+    pub last_modified: Option<DateTime> = .None,
+    pub recurrence_id: Option<DateOrDateTime> = .None,
+    pub rrule: Vec<Recur> = [],
+    pub rdate: Vec<RDateValue> = [],
+    pub exdate: Vec<DateOrDateTime> = [],
+    pub organizer: Option<Organizer> = .None,
+    pub attendees: Vec<Attendee> = [],
+    pub categories: Vec<str> = [],
+    pub comments: Vec<str> = [],
+    pub contacts: Vec<str> = [],
+    pub resources: Vec<str> = [],
+    pub related_to: Vec<RelatedTo> = [],
+    pub attachments: Vec<Attachment> = [],
+    pub color: Option<str> = .None,
+    pub images: Vec<Attachment> = [],
+    pub conferences: Vec<Property> = [],
+    pub alarms: Vec<VAlarm> = [],
+    pub properties: Vec<Property> = [],
+}
+
+/// Construct a `VEvent` with a `UID`.
+pub fn VEvent.new(uid: str) -> VEvent {
+    VEvent { uid: .Some(uid.clone()) }
+}
+
+/// Set `DTSTAMP` on `ev`.
+pub fn VEvent.with_dtstamp(move ev: VEvent, move dt: DateTime) -> VEvent {
+    let e: VEvent = move ev
+    e.dtstamp = .Some(dt)
+    e
+}
+
+/// Set `DTSTART` on `ev`.
+pub fn VEvent.with_dtstart(move ev: VEvent, move dt: DateOrDateTime) -> VEvent {
+    let e: VEvent = move ev
+    e.dtstart = .Some(dt)
+    e
+}
+
+/// Set `DTEND` on `ev`.
+pub fn VEvent.with_dtend(move ev: VEvent, move dt: DateOrDateTime) -> VEvent {
+    let e: VEvent = move ev
+    e.dtend = .Some(dt)
+    e
+}
+
+/// Set `DURATION` on `ev`.
+pub fn VEvent.with_duration(move ev: VEvent, duration: Duration) -> VEvent {
+    let e: VEvent = move ev
+    e.duration = .Some(duration)
+    e
+}
+
+/// Set `SUMMARY` on `ev`.
+pub fn VEvent.with_summary(move ev: VEvent, summary: str) -> VEvent {
+    let e: VEvent = move ev
+    e.summary = .Some(summary.clone())
+    e
+}
+
+/// Set `DESCRIPTION` on `ev`.
+pub fn VEvent.with_description(move ev: VEvent, description: str) -> VEvent {
+    let e: VEvent = move ev
+    e.description = .Some(description.clone())
+    e
+}
+
+/// Set `LOCATION` on `ev`.
+pub fn VEvent.with_location(move ev: VEvent, location: str) -> VEvent {
+    let e: VEvent = move ev
+    e.location = .Some(location.clone())
+    e
+}
+
+/// Set `GEO` on `ev`.
+pub fn VEvent.with_geo(move ev: VEvent, geo: Geo) -> VEvent {
+    let e: VEvent = move ev
+    e.geo = .Some(geo)
+    e
+}
+
+/// Set `URL` on `ev`.
+pub fn VEvent.with_url(move ev: VEvent, url: str) -> VEvent {
+    let e: VEvent = move ev
+    e.url = .Some(url.clone())
+    e
+}
+
+/// Set `STATUS` on `ev`.
+pub fn VEvent.with_status(move ev: VEvent, move status: Status) -> VEvent {
+    let e: VEvent = move ev
+    e.status = .Some(status)
+    e
+}
+
+/// Set `TRANSP` on `ev`.
+pub fn VEvent.with_transp(move ev: VEvent, transp: Transp) -> VEvent {
+    let e: VEvent = move ev
+    e.transp = .Some(transp)
+    e
+}
+
+/// Set `CLASS` on `ev`.
+pub fn VEvent.with_class(move ev: VEvent, move class: Classification) -> VEvent {
+    let e: VEvent = move ev
+    e.class = .Some(class)
+    e
+}
+
+/// Set `PRIORITY` on `ev`.
+pub fn VEvent.with_priority(move ev: VEvent, priority: u8) -> VEvent {
+    let e: VEvent = move ev
+    e.priority = .Some(priority)
+    e
+}
+
+/// Set `SEQUENCE` on `ev`.
+pub fn VEvent.with_sequence(move ev: VEvent, sequence: u32) -> VEvent {
+    let e: VEvent = move ev
+    e.sequence = .Some(sequence)
+    e
+}
+
+/// Append an `RRULE` to `ev`.
+pub fn VEvent.with_rrule(move ev: VEvent, move rule: Recur) -> VEvent {
+    let e: VEvent = move ev
+    e.rrule.push(rule)
+    e
+}
+
+/// Append an `EXDATE` to `ev`.
+pub fn VEvent.with_exdate(move ev: VEvent, move dt: DateOrDateTime) -> VEvent {
+    let e: VEvent = move ev
+    e.exdate.push(dt)
+    e
+}
+
+/// Append an `RDATE` to `ev`.
+pub fn VEvent.with_rdate(move ev: VEvent, move val: RDateValue) -> VEvent {
+    let e: VEvent = move ev
+    e.rdate.push(val)
+    e
+}
+
+/// Set `ORGANIZER` on `ev`.
+pub fn VEvent.with_organizer(move ev: VEvent, move organizer: Organizer) -> VEvent {
+    let e: VEvent = move ev
+    e.organizer = .Some(organizer)
+    e
+}
+
+/// Append an `ATTENDEE` to `ev`.
+pub fn VEvent.with_attendee(move ev: VEvent, move attendee: Attendee) -> VEvent {
+    let e: VEvent = move ev
+    e.attendees.push(attendee)
+    e
+}
+
+/// Append a `CATEGORIES` label to `ev`.
+pub fn VEvent.with_category(move ev: VEvent, category: str) -> VEvent {
+    let e: VEvent = move ev
+    e.categories.push(category.clone())
+    e
+}
+
+/// Append an `ATTACH` item to `ev`.
+pub fn VEvent.with_attachment(move ev: VEvent, move attach: Attachment) -> VEvent {
+    let e: VEvent = move ev
+    e.attachments.push(attach)
+    e
+}
+
+/// Set RFC 7986 `COLOR` on `ev`.
+pub fn VEvent.with_color(move ev: VEvent, color: str) -> VEvent {
+    let e: VEvent = move ev
+    e.color = .Some(color.clone())
+    e
+}
+
+/// Attach a `VALARM` to `ev`.
+pub fn VEvent.with_alarm(move ev: VEvent, move alarm: VAlarm) -> VEvent {
+    let e: VEvent = move ev
+    e.alarms.push(alarm)
+    e
+}
+
+/// Append a custom/extension `Property` to `ev`.
+pub fn VEvent.with_property(move ev: VEvent, move prop: Property) -> VEvent {
+    let e: VEvent = move ev
+    e.properties.push(prop)
+    e
+}
+
+/// Preserved non-standard or vendor component (e.g. `X-EVENT-SERIES`, `VVENUE`, `VAVAILABILITY`).
+@derive(Eq, Show)
+pub struct RawComponent {
+    pub name: str,
+    pub properties: Vec<Property> = [],
+    pub subcomponents: Vec<RawComponent> = [],
+}
+
+/// Construct a custom `RawComponent`.
+pub fn RawComponent.new(name: str) -> RawComponent {
+    RawComponent { name: name.clone() }
+}
+
+/// Append a property to `rc`.
+pub fn RawComponent.with_property(move rc: RawComponent, move prop: Property) -> RawComponent {
+    let c: RawComponent = move rc
+    c.properties.push(prop)
+    c
+}
+
+/// A component contained inside an `ICalendar`.
+@derive(Eq, Show)
+pub enum CalendarComponent {
+    Event(VEvent),
+    Todo(VTodo),
+    Journal(VJournal),
+    FreeBusy(VFreeBusy),
+    Timezone(VTimezone),
+    Alarm(VAlarm),
+    Other(RawComponent),
+}
+
+/// Top-level RFC 5545 + RFC 7986 `VCALENDAR` object.
+@derive(Eq, Show)
+pub struct ICalendar {
+    pub prodid: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub calscale: Option<str> = .None,
+    pub method: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub uid: Option<str> = .None,
+    pub last_modified: Option<DateTime> = .None,
+    pub url: Option<str> = .None,
+    pub refresh_interval: Option<Duration> = .None,
+    pub source: Option<str> = .None,
+    pub color: Option<str> = .None,
+    pub categories: Vec<str> = [],
+    pub properties: Vec<Property> = [],
+    pub components: Vec<CalendarComponent> = [],
+}
+
+/// Create a new `ICalendar` initialized with `VERSION:2.0` and a default `PRODID`.
+pub fn ICalendar.new() -> ICalendar {
+    ICalendar {
+        prodid: .Some("-//Blood-Libs//calcard 0.1.0//EN"),
+        version: .Some("2.0"),
+    }
+}
+
+/// Create a completely empty `ICalendar` without default `VERSION`/`PRODID`.
+pub fn ICalendar.empty() -> ICalendar {
+    ICalendar {}
+}
+
+/// Set `PRODID` on `cal`.
+pub fn ICalendar.with_prodid(move cal: ICalendar, prodid: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.prodid = .Some(prodid.clone())
+    c
+}
+
+/// Set `VERSION` on `cal`.
+pub fn ICalendar.with_version(move cal: ICalendar, version: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.version = .Some(version.clone())
+    c
+}
+
+/// Set `CALSCALE` on `cal` (e.g. `"GREGORIAN"`).
+pub fn ICalendar.with_calscale(move cal: ICalendar, calscale: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.calscale = .Some(calscale.clone())
+    c
+}
+
+/// Set `METHOD` on `cal` (e.g. `"PUBLISH"`, `"REQUEST"`).
+pub fn ICalendar.with_method(move cal: ICalendar, method: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.method = .Some(method.clone())
+    c
+}
+
+/// Set RFC 7986 `NAME` on `cal`.
+pub fn ICalendar.with_name(move cal: ICalendar, name: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.name = .Some(name.clone())
+    c
+}
+
+/// Set RFC 7986 `DESCRIPTION` on `cal`.
+pub fn ICalendar.with_description(move cal: ICalendar, desc: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.description = .Some(desc.clone())
+    c
+}
+
+/// Set RFC 7986 `COLOR` on `cal`.
+pub fn ICalendar.with_color(move cal: ICalendar, color: str) -> ICalendar {
+    let c: ICalendar = move cal
+    c.color = .Some(color.clone())
+    c
+}
+
+/// Set RFC 7986 `REFRESH-INTERVAL` on `cal`.
+pub fn ICalendar.with_refresh_interval(move cal: ICalendar, interval: Duration) -> ICalendar {
+    let c: ICalendar = move cal
+    c.refresh_interval = .Some(interval)
+    c
+}
+
+/// Append a `VEvent` to `cal`.
+pub fn ICalendar.with_event(move cal: ICalendar, move event: VEvent) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(.Event(event))
+    c
+}
+
+/// Append a `VTodo` to `cal`.
+pub fn ICalendar.with_todo(move cal: ICalendar, move todo: VTodo) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(.Todo(todo))
+    c
+}
+
+/// Append a `VJournal` to `cal`.
+pub fn ICalendar.with_journal(move cal: ICalendar, move journal: VJournal) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(.Journal(journal))
+    c
+}
+
+/// Append a `VFreeBusy` to `cal`.
+pub fn ICalendar.with_freebusy(move cal: ICalendar, move fb: VFreeBusy) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(.FreeBusy(fb))
+    c
+}
+
+/// Append a `VTimezone` to `cal`.
+pub fn ICalendar.with_timezone(move cal: ICalendar, move tz: VTimezone) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(.Timezone(tz))
+    c
+}
+
+/// Append any `CalendarComponent` to `cal`.
+pub fn ICalendar.with_component(move cal: ICalendar, move comp: CalendarComponent) -> ICalendar {
+    let c: ICalendar = move cal
+    c.components.push(comp)
+    c
+}
+
+/// Append an extra/custom `Property` to `cal`.
+pub fn ICalendar.with_property(move cal: ICalendar, move prop: Property) -> ICalendar {
+    let c: ICalendar = move cal
+    c.properties.push(prop)
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Parameter / value extraction helpers for iCalendar parsing
+// ---------------------------------------------------------------------------
+
+priv fn params_find_first(params: [Parameter], key: str) -> Option<str> {
+    for p in params {
+        if str_eq_ascii_ci(p.name, key) {
+            if p.values.len() > 0u64 {
+                return .Some(p.values[0u64].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn params_has_value_ci(params: [Parameter], key: str, expected: str) -> bool {
+    for p in params {
+        if str_eq_ascii_ci(p.name, key) {
+            if p.has_value_ci(expected) { return true }
+        }
+    }
+    false
+}
+
+priv fn parse_attendee_from_raw(move params: Vec<Parameter>, val_bytes: [u8]) -> Attendee {
+    let att: Attendee = Attendee { address: CalAddress.new(bytes_to_str_lossy(trim_ascii_bytes(val_bytes))) }
+    for p in move params {
+        let nb: [u8] = p.name
+        if eq_ascii_ci_str(nb, "CN") && p.values.len() > 0u64 {
+            att.cn = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "CUTYPE") && p.values.len() > 0u64 {
+            att.cutype = .Some(CalendarUserType.parse(p.values[0u64]))
+        } else if eq_ascii_ci_str(nb, "ROLE") && p.values.len() > 0u64 {
+            att.role = .Some(ParticipationRole.parse(p.values[0u64]))
+        } else if eq_ascii_ci_str(nb, "PARTSTAT") && p.values.len() > 0u64 {
+            att.partstat = .Some(ParticipationStatus.parse(p.values[0u64]))
+        } else if eq_ascii_ci_str(nb, "RSVP") && p.values.len() > 0u64 {
+            att.rsvp = .Some(str_eq_ascii_ci(p.values[0u64], "TRUE"))
+        } else if eq_ascii_ci_str(nb, "MEMBER") {
+            for v in move p.values { att.member.push(v) }
+        } else if eq_ascii_ci_str(nb, "DELEGATED-TO") {
+            for v in move p.values { att.delegated_to.push(v) }
+        } else if eq_ascii_ci_str(nb, "DELEGATED-FROM") {
+            for v in move p.values { att.delegated_from.push(v) }
+        } else if eq_ascii_ci_str(nb, "SENT-BY") && p.values.len() > 0u64 {
+            att.sent_by = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "DIR") && p.values.len() > 0u64 {
+            att.dir = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "LANGUAGE") && p.values.len() > 0u64 {
+            att.language = .Some(p.values[0u64].clone())
+        } else {
+            att.params.push(p)
+        }
+    }
+    att
+}
+
+priv fn parse_organizer_from_raw(move params: Vec<Parameter>, val_bytes: [u8]) -> Organizer {
+    let org: Organizer = Organizer { address: CalAddress.new(bytes_to_str_lossy(trim_ascii_bytes(val_bytes))) }
+    for p in move params {
+        let nb: [u8] = p.name
+        if eq_ascii_ci_str(nb, "CN") && p.values.len() > 0u64 {
+            org.cn = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "DIR") && p.values.len() > 0u64 {
+            org.dir = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "SENT-BY") && p.values.len() > 0u64 {
+            org.sent_by = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "LANGUAGE") && p.values.len() > 0u64 {
+            org.language = .Some(p.values[0u64].clone())
+        } else {
+            org.params.push(p)
+        }
+    }
+    org
+}
+
+priv fn parse_attachment_from_raw(
+    move params: Vec<Parameter>,
+    val_bytes: [u8],
+    strict: bool,
+) -> Attachment fails { ParseError } {
+    let is_binary: bool = params_has_value_ci(params.view_of(), "VALUE", "BINARY")
+        || params_has_value_ci(params.view_of(), "ENCODING", "BASE64")
+    let fmttype: Option<str> = .None
+    let filename: Option<str> = .None
+    let extras: Vec<Parameter> = []
+    for p in move params {
+        let nb: [u8] = p.name
+        if eq_ascii_ci_str(nb, "FMTTYPE") && p.values.len() > 0u64 {
+            fmttype = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "FILENAME") && p.values.len() > 0u64 {
+            filename = .Some(p.values[0u64].clone())
+        } else if eq_ascii_ci_str(nb, "VALUE") || eq_ascii_ci_str(nb, "ENCODING") {
+            ()
+        } else {
+            extras.push(p)
+        }
+    }
+    if is_binary {
+        let res: Result<Binary, ParseError> = try Binary.from_base64_bytes(val_bytes)
+        match res {
+            .Ok(bin) => .Binary { data: bin, fmttype, filename, params: extras },
+            .Err(e) => if strict {
+                fail e
+            } else {
+                .Uri { uri: bytes_to_str_lossy(val_bytes), fmttype, filename, params: extras }
+            },
+        }
+    } else {
+        .Uri { uri: bytes_to_str_lossy(val_bytes), fmttype, filename, params: extras }
+    }
+}
+
+priv fn parse_trigger_from_raw(
+    params: [Parameter],
+    val_bytes: [u8],
+    line_num: u64,
+    offset: u64,
+) -> Trigger fails { ParseError } {
+    let is_dt: bool = params_has_value_ci(params, "VALUE", "DATE-TIME")
+    if is_dt {
+        let dt: DateTime = DateTime.parse_bytes(val_bytes, .None)?
+        return .Absolute(dt)
+    }
+    let related: TriggerRelated = match params_find_first(params, "RELATED") {
+        .Some(v) if str_eq_ascii_ci(v, "END") => .End,
+        _ => .Start,
+    }
+    let dur_res: Result<Duration, ParseError> = try Duration.parse_bytes(val_bytes)
+    match dur_res {
+        .Ok(dur) => .Relative { duration: dur, related },
+        .Err(_) => {
+            // Lenient fallback: try absolute DATE-TIME if DURATION failed
+            let dt_res: Result<DateTime, ParseError> = try DateTime.parse_bytes(val_bytes, .None)
+            match dt_res {
+                .Ok(dt) => .Absolute(dt),
+                .Err(_) => fail ParseError.InvalidValue {
+                    offset,
+                    line: line_num,
+                    kind: "TRIGGER",
+                    detail: bytes_to_str_lossy(val_bytes),
+                },
+            }
+        },
+    }
+}
+
+priv fn parse_date_or_dt_from_raw(
+    params: [Parameter],
+    val_bytes: [u8],
+) -> DateOrDateTime fails { ParseError } {
+    let force_date: bool = params_has_value_ci(params, "VALUE", "DATE")
+    let tzid: Option<str> = params_find_first(params, "TZID")
+    DateOrDateTime.parse_bytes(val_bytes, tzid, force_date)?
+}
+
+priv fn parse_exdate_list(
+    params: [Parameter],
+    val_bytes: [u8],
+    mut out: Vec<DateOrDateTime>,
+    strict: bool,
+) fails { ParseError } {
+    let force_date: bool = params_has_value_ci(params, "VALUE", "DATE")
+    let tzid: Option<str> = params_find_first(params, "TZID")
+    let pos: u64 = 0u64
+    let n: u64 = val_bytes.len()
+    while pos < n {
+        let end: u64 = pos
+        while end < n && val_bytes[end] != 44u8 { end += 1u64 }
+        let seg: [u8] = trim_ascii_bytes(val_bytes[pos..end])
+        if seg.len() > 0u64 {
+            let res: Result<DateOrDateTime, ParseError> = try DateOrDateTime.parse_bytes(seg, tzid, force_date)
+            match res {
+                .Ok(d) => out.push(d),
+                .Err(e) => if strict { fail e },
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+}
+
+priv fn parse_rdate_list(
+    params: [Parameter],
+    val_bytes: [u8],
+    mut out: Vec<RDateValue>,
+    strict: bool,
+) fails { ParseError } {
+    let is_period: bool = params_has_value_ci(params, "VALUE", "PERIOD")
+    let force_date: bool = params_has_value_ci(params, "VALUE", "DATE")
+    let tzid: Option<str> = params_find_first(params, "TZID")
+    let pos: u64 = 0u64
+    let n: u64 = val_bytes.len()
+    while pos < n {
+        let end: u64 = pos
+        while end < n && val_bytes[end] != 44u8 { end += 1u64 }
+        let seg: [u8] = trim_ascii_bytes(val_bytes[pos..end])
+        if seg.len() > 0u64 {
+            if is_period {
+                let res: Result<Period, ParseError> = try Period.parse_bytes(seg)
+                match res {
+                    .Ok(p) => out.push(.Period(p)),
+                    .Err(e) => if strict { fail e },
+                }
+            } else {
+                let res: Result<DateOrDateTime, ParseError> = try DateOrDateTime.parse_bytes(seg, tzid, force_date)
+                match res {
+                    .Ok(.Date(d)) => out.push(.Date(d)),
+                    .Ok(.DateTime(dt)) => out.push(.DateTime(dt)),
+                    .Err(e) => if strict { fail e },
+                }
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+}
+
+priv fn parse_related_to_from_raw(move params: Vec<Parameter>, val_bytes: [u8]) -> RelatedTo {
+    let uid: str = unescape_text_bytes(val_bytes, false)
+    let reltype: Option<str> = .None
+    let extras: Vec<Parameter> = []
+    for p in move params {
+        if str_eq_ascii_ci(p.name, "RELTYPE") && p.values.len() > 0u64 {
+            reltype = .Some(p.values[0u64].clone())
+        } else {
+            extras.push(p)
+        }
+    }
+    RelatedTo { uid, reltype, params: extras }
+}
+
+// ---------------------------------------------------------------------------
+// Component parsers (using shared LineScanner over src: [u8])
+// ---------------------------------------------------------------------------
+
+priv fn parse_raw_component_body(
+    mut sc: LineScanner,
+    src: [u8],
+    comp_name: str,
+    depth: u64,
+    opts: ParseOptions,
+) -> RawComponent fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let comp: RawComponent = RawComponent.new(comp_name)
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => {
+                s0 = start
+                e0 = end
+                line_num = line
+                offset = off
+            },
+            .Folded { line, offset: off } => {
+                is_folded = true
+                line_num = line
+                offset = off
+            },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: comp_name.clone() }
+                }
+                return comp
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, comp_name) && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: comp_name.clone(),
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return comp
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub_name: str = ascii_upper_bytes(trim_ascii_bytes(vb))
+            let sub: RawComponent = parse_raw_component_body(mut sc, src, sub_name, depth + 1u64, opts)?
+            comp.subcomponents.push(sub)
+            continue
+        }
+        comp.properties.push(raw_line_to_property(move raw, lb))
+    }
+    comp
+}
+
+priv fn parse_valarm_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VAlarm fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let alarm: VAlarm = VAlarm {
+        action: .Display,
+        trigger: .Relative { duration: Duration.zero(), related: .Start },
+    }
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VALARM" }
+                }
+                return alarm
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VALARM") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VALARM",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return alarm
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub_name: str = ascii_upper_bytes(trim_ascii_bytes(vb))
+            let _ = parse_raw_component_body(mut sc, src, sub_name, depth + 1u64, opts)?
+            continue
+        }
+        if eq_ascii_ci_str(nb, "ACTION") {
+            alarm.action = Action.parse_bytes(vb)
+        } else if eq_ascii_ci_str(nb, "TRIGGER") {
+            let res: Result<Trigger, ParseError> = try parse_trigger_from_raw(raw.params.view_of(), vb, line_num, offset)
+            match res {
+                .Ok(tr) => { alarm.trigger = tr },
+                .Err(e) => if strict { fail e } else { alarm.properties.push(raw_line_to_property(move raw, lb)) },
+            }
+        } else if eq_ascii_ci_str(nb, "DURATION") {
+            let res: Result<Duration, ParseError> = try Duration.parse_bytes(vb)
+            match res {
+                .Ok(d) => { alarm.duration = .Some(d) },
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "REPEAT") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= std.u32.MAX.to_u64() => { alarm.repeat = .Some(n.to_u32()) },
+                _ => if strict {
+                    fail ParseError.InvalidValue { offset, line: line_num, kind: "REPEAT", detail: bytes_to_str_lossy(vb) }
+                },
+            }
+        } else if eq_ascii_ci_str(nb, "DESCRIPTION") {
+            alarm.description = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "SUMMARY") {
+            alarm.summary = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "ATTENDEE") {
+            alarm.attendees.push(parse_attendee_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTACH") {
+            alarm.attach = .Some(parse_attachment_from_raw(move raw.params, vb, strict)?)
+        } else if eq_ascii_ci_str(nb, "UID") {
+            alarm.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "ACKNOWLEDGED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res {
+                .Ok(dt) => { alarm.acknowledged = .Some(dt) },
+                .Err(e) => if strict { fail e },
+            }
+        } else {
+            alarm.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    alarm
+}
+
+priv fn parse_tz_observance_body(
+    mut sc: LineScanner,
+    src: [u8],
+    comp_name: str,
+    depth: u64,
+    opts: ParseOptions,
+) -> TimezoneObservance fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let obs: TimezoneObservance = TimezoneObservance {
+        dtstart: DateTime.floating(1970u16, 1u8, 1u8, 0u8, 0u8, 0u8),
+        tzoffsetfrom: UtcOffset { negative: false, hours: 0u8, minutes: 0u8, seconds: 0u8 },
+        tzoffsetto: UtcOffset { negative: false, hours: 0u8, minutes: 0u8, seconds: 0u8 },
+    }
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: comp_name.clone() }
+                }
+                return obs
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, comp_name) && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: comp_name.clone(),
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return obs
+        }
+        if eq_ascii_ci_str(nb, "DTSTART") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res {
+                .Ok(dt) => { obs.dtstart = dt },
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "TZOFFSETFROM") {
+            let res: Result<UtcOffset, ParseError> = try UtcOffset.parse_bytes(vb)
+            match res {
+                .Ok(off) => { obs.tzoffsetfrom = off },
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "TZOFFSETTO") {
+            let res: Result<UtcOffset, ParseError> = try UtcOffset.parse_bytes(vb)
+            match res {
+                .Ok(off) => { obs.tzoffsetto = off },
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "TZNAME") {
+            obs.tznames.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "RRULE") {
+            let res: Result<Recur, ParseError> = try Recur.parse_bytes(vb)
+            match res {
+                .Ok(r) => obs.rrule.push(r),
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "RDATE") {
+            parse_exdate_list(raw.params.view_of(), vb, mut obs.rdate, strict)?
+        } else if eq_ascii_ci_str(nb, "COMMENT") {
+            obs.comments.push(unescape_text_bytes(vb, false))
+        } else {
+            obs.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    obs
+}
+
+priv fn parse_vtimezone_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VTimezone fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let tz: VTimezone = VTimezone { tzid: "" }
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VTIMEZONE" }
+                }
+                return tz
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VTIMEZONE") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VTIMEZONE",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return tz
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub: [u8] = trim_ascii_bytes(vb)
+            if eq_ascii_ci_str(sub, "STANDARD") {
+                tz.standard.push(parse_tz_observance_body(mut sc, src, "STANDARD", depth + 1u64, opts)?)
+            } else if eq_ascii_ci_str(sub, "DAYLIGHT") {
+                tz.daylight.push(parse_tz_observance_body(mut sc, src, "DAYLIGHT", depth + 1u64, opts)?)
+            } else {
+                let sub_name: str = ascii_upper_bytes(sub)
+                let _ = parse_raw_component_body(mut sc, src, sub_name, depth + 1u64, opts)?
+            }
+            continue
+        }
+        if eq_ascii_ci_str(nb, "TZID") {
+            tz.tzid = unescape_text_bytes(vb, false)
+        } else if eq_ascii_ci_str(nb, "LAST-MODIFIED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res {
+                .Ok(dt) => { tz.last_modified = .Some(dt) },
+                .Err(e) => if strict { fail e },
+            }
+        } else if eq_ascii_ci_str(nb, "TZURL") {
+            tz.tzurl = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else {
+            tz.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    tz
+}
+
+priv fn parse_vfreebusy_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VFreeBusy fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let fb: VFreeBusy = VFreeBusy {}
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VFREEBUSY" }
+                }
+                return fb
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VFREEBUSY") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VFREEBUSY",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return fb
+        }
+        if eq_ascii_ci_str(nb, "UID") {
+            fb.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DTSTAMP") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { fb.dtstamp = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTSTART") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { fb.dtstart = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTEND") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { fb.dtend = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "ORGANIZER") {
+            fb.organizer = .Some(parse_organizer_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTENDEE") {
+            fb.attendees.push(parse_attendee_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "CONTACT") {
+            fb.contact = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "URL") {
+            fb.url = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "COMMENT") {
+            fb.comments.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "FREEBUSY") {
+            let fbtype: FreeBusyType = .Busy
+            let extras: Vec<Parameter> = []
+            for p in move raw.params {
+                if str_eq_ascii_ci(p.name, "FBTYPE") && p.values.len() > 0u64 {
+                    fbtype = FreeBusyType.parse(p.values[0u64])
+                } else {
+                    extras.push(p)
+                }
+            }
+            let periods: Vec<Period> = []
+            let pos: u64 = 0u64
+            while pos < vb.len() {
+                let end: u64 = pos
+                while end < vb.len() && vb[end] != 44u8 { end += 1u64 }
+                let seg: [u8] = trim_ascii_bytes(vb[pos..end])
+                if seg.len() > 0u64 {
+                    let res: Result<Period, ParseError> = try Period.parse_bytes(seg)
+                    match res {
+                        .Ok(per) => periods.push(per),
+                        .Err(e) => if strict { fail e },
+                    }
+                }
+                pos = if end < vb.len() { end + 1u64 } else { vb.len() }
+            }
+            fb.freebusy.push(FreeBusyEntry { fbtype, periods, params: extras })
+        } else {
+            fb.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    fb
+}
+
+priv fn parse_vjournal_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VJournal fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let j: VJournal = VJournal {}
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VJOURNAL" }
+                }
+                return j
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VJOURNAL") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VJOURNAL",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return j
+        }
+        if eq_ascii_ci_str(nb, "UID") {
+            j.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DTSTAMP") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { j.dtstamp = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTSTART") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { j.dtstart = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "SUMMARY") {
+            j.summary = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DESCRIPTION") {
+            j.descriptions.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "URL") {
+            j.url = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "STATUS") {
+            j.status = .Some(Status.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "CLASS") {
+            j.class = .Some(Classification.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "SEQUENCE") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= std.u32.MAX.to_u64() => { j.sequence = .Some(n.to_u32()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "SEQUENCE", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "CREATED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { j.created = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "LAST-MODIFIED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { j.last_modified = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RECURRENCE-ID") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { j.recurrence_id = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RRULE") {
+            let res: Result<Recur, ParseError> = try Recur.parse_bytes(vb)
+            match res { .Ok(r) => j.rrule.push(r), .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RDATE") {
+            parse_rdate_list(raw.params.view_of(), vb, mut j.rdate, strict)?
+        } else if eq_ascii_ci_str(nb, "EXDATE") {
+            parse_exdate_list(raw.params.view_of(), vb, mut j.exdate, strict)?
+        } else if eq_ascii_ci_str(nb, "ORGANIZER") {
+            j.organizer = .Some(parse_organizer_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTENDEE") {
+            j.attendees.push(parse_attendee_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "CATEGORIES") {
+            for c in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !c.is_empty() { j.categories.push(c) }
+            }
+        } else if eq_ascii_ci_str(nb, "COMMENT") {
+            j.comments.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "CONTACT") {
+            j.contacts.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "RELATED-TO") {
+            j.related_to.push(parse_related_to_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTACH") {
+            j.attachments.push(parse_attachment_from_raw(move raw.params, vb, strict)?)
+        } else if eq_ascii_ci_str(nb, "COLOR") {
+            j.color = .Some(unescape_text_bytes(vb, false))
+        } else {
+            j.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    j
+}
+
+priv fn parse_vtodo_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VTodo fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let td: VTodo = VTodo {}
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VTODO" }
+                }
+                return td
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VTODO") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VTODO",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return td
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub: [u8] = trim_ascii_bytes(vb)
+            if eq_ascii_ci_str(sub, "VALARM") {
+                td.alarms.push(parse_valarm_body(mut sc, src, depth + 1u64, opts)?)
+            } else {
+                let sub_name: str = ascii_upper_bytes(sub)
+                let _ = parse_raw_component_body(mut sc, src, sub_name, depth + 1u64, opts)?
+            }
+            continue
+        }
+        if eq_ascii_ci_str(nb, "UID") {
+            td.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DTSTAMP") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { td.dtstamp = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTSTART") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { td.dtstart = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DUE") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { td.due = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "COMPLETED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { td.completed = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DURATION") {
+            let res: Result<Duration, ParseError> = try Duration.parse_bytes(vb)
+            match res { .Ok(d) => { td.duration = .Some(d) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "SUMMARY") {
+            td.summary = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DESCRIPTION") {
+            td.description = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "LOCATION") {
+            td.location = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "GEO") {
+            let res: Result<Geo, ParseError> = try Geo.parse_ical_bytes(vb)
+            match res { .Ok(g) => { td.geo = .Some(g) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "URL") {
+            td.url = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "STATUS") {
+            td.status = .Some(Status.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "CLASS") {
+            td.class = .Some(Classification.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "PRIORITY") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= 255u64 => { td.priority = .Some(n.to_u8()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "PRIORITY", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "PERCENT-COMPLETE") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= 100u64 => { td.percent_complete = .Some(n.to_u8()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "PERCENT-COMPLETE", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "SEQUENCE") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= std.u32.MAX.to_u64() => { td.sequence = .Some(n.to_u32()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "SEQUENCE", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "CREATED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { td.created = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "LAST-MODIFIED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { td.last_modified = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RECURRENCE-ID") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { td.recurrence_id = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RRULE") {
+            let res: Result<Recur, ParseError> = try Recur.parse_bytes(vb)
+            match res { .Ok(r) => td.rrule.push(r), .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RDATE") {
+            parse_rdate_list(raw.params.view_of(), vb, mut td.rdate, strict)?
+        } else if eq_ascii_ci_str(nb, "EXDATE") {
+            parse_exdate_list(raw.params.view_of(), vb, mut td.exdate, strict)?
+        } else if eq_ascii_ci_str(nb, "ORGANIZER") {
+            td.organizer = .Some(parse_organizer_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTENDEE") {
+            td.attendees.push(parse_attendee_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "CATEGORIES") {
+            for c in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !c.is_empty() { td.categories.push(c) }
+            }
+        } else if eq_ascii_ci_str(nb, "COMMENT") {
+            td.comments.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "CONTACT") {
+            td.contacts.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "RESOURCES") {
+            for r in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !r.is_empty() { td.resources.push(r) }
+            }
+        } else if eq_ascii_ci_str(nb, "RELATED-TO") {
+            td.related_to.push(parse_related_to_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTACH") {
+            td.attachments.push(parse_attachment_from_raw(move raw.params, vb, strict)?)
+        } else if eq_ascii_ci_str(nb, "COLOR") {
+            td.color = .Some(unescape_text_bytes(vb, false))
+        } else {
+            td.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    td
+}
+
+priv fn parse_vevent_body(
+    mut sc: LineScanner,
+    src: [u8],
+    depth: u64,
+    opts: ParseOptions,
+) -> VEvent fails { ParseError } {
+    if depth > opts.max_depth {
+        fail ParseError.MaxDepthExceeded { offset: sc.pos, line: sc.line, max_depth: opts.max_depth }
+    }
+    let strict: bool = opts.mode is .Strict
+    let ev: VEvent = VEvent {}
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VEVENT" }
+                }
+                return ev
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VEVENT") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VEVENT",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return ev
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub: [u8] = trim_ascii_bytes(vb)
+            if eq_ascii_ci_str(sub, "VALARM") {
+                ev.alarms.push(parse_valarm_body(mut sc, src, depth + 1u64, opts)?)
+            } else {
+                let sub_name: str = ascii_upper_bytes(sub)
+                let _ = parse_raw_component_body(mut sc, src, sub_name, depth + 1u64, opts)?
+            }
+            continue
+        }
+        if eq_ascii_ci_str(nb, "UID") {
+            ev.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DTSTAMP") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { ev.dtstamp = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTSTART") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { ev.dtstart = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DTEND") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { ev.dtend = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "DURATION") {
+            let res: Result<Duration, ParseError> = try Duration.parse_bytes(vb)
+            match res { .Ok(d) => { ev.duration = .Some(d) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "SUMMARY") {
+            ev.summary = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DESCRIPTION") {
+            ev.description = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "LOCATION") {
+            ev.location = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "GEO") {
+            let res: Result<Geo, ParseError> = try Geo.parse_ical_bytes(vb)
+            match res { .Ok(g) => { ev.geo = .Some(g) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "URL") {
+            ev.url = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "STATUS") {
+            ev.status = .Some(Status.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "TRANSP") {
+            match Transp.parse_bytes(vb) {
+                .Some(t) => { ev.transp = .Some(t) },
+                .None => if strict {
+                    fail ParseError.InvalidValue { offset, line: line_num, kind: "TRANSP", detail: bytes_to_str_lossy(vb) }
+                },
+            }
+        } else if eq_ascii_ci_str(nb, "CLASS") {
+            ev.class = .Some(Classification.parse_bytes(vb))
+        } else if eq_ascii_ci_str(nb, "PRIORITY") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= 255u64 => { ev.priority = .Some(n.to_u8()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "PRIORITY", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "SEQUENCE") {
+            match parse_u64_bytes(vb) {
+                .Some(n) if n <= std.u32.MAX.to_u64() => { ev.sequence = .Some(n.to_u32()) },
+                _ => if strict { fail ParseError.InvalidValue { offset, line: line_num, kind: "SEQUENCE", detail: bytes_to_str_lossy(vb) } },
+            }
+        } else if eq_ascii_ci_str(nb, "CREATED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { ev.created = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "LAST-MODIFIED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { ev.last_modified = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RECURRENCE-ID") {
+            let res: Result<DateOrDateTime, ParseError> = try parse_date_or_dt_from_raw(raw.params.view_of(), vb)
+            match res { .Ok(dt) => { ev.recurrence_id = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RRULE") {
+            let res: Result<Recur, ParseError> = try Recur.parse_bytes(vb)
+            match res { .Ok(r) => ev.rrule.push(r), .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "RDATE") {
+            parse_rdate_list(raw.params.view_of(), vb, mut ev.rdate, strict)?
+        } else if eq_ascii_ci_str(nb, "EXDATE") {
+            parse_exdate_list(raw.params.view_of(), vb, mut ev.exdate, strict)?
+        } else if eq_ascii_ci_str(nb, "ORGANIZER") {
+            ev.organizer = .Some(parse_organizer_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTENDEE") {
+            ev.attendees.push(parse_attendee_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "CATEGORIES") {
+            for c in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !c.is_empty() { ev.categories.push(c) }
+            }
+        } else if eq_ascii_ci_str(nb, "COMMENT") {
+            ev.comments.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "CONTACT") {
+            ev.contacts.push(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "RESOURCES") {
+            for r in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !r.is_empty() { ev.resources.push(r) }
+            }
+        } else if eq_ascii_ci_str(nb, "RELATED-TO") {
+            ev.related_to.push(parse_related_to_from_raw(move raw.params, vb))
+        } else if eq_ascii_ci_str(nb, "ATTACH") {
+            ev.attachments.push(parse_attachment_from_raw(move raw.params, vb, strict)?)
+        } else if eq_ascii_ci_str(nb, "IMAGE") {
+            ev.images.push(parse_attachment_from_raw(move raw.params, vb, strict)?)
+        } else if eq_ascii_ci_str(nb, "CONFERENCE") {
+            ev.conferences.push(raw_line_to_property(move raw, lb))
+        } else if eq_ascii_ci_str(nb, "COLOR") {
+            ev.color = .Some(unescape_text_bytes(vb, false))
+        } else {
+            ev.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    ev
+}
+
+/// Parse the body of a `VCALENDAR` after `BEGIN:VCALENDAR` has already been consumed.
+priv fn parse_vcalendar_body(
+    mut sc: LineScanner,
+    src: [u8],
+    opts: ParseOptions,
+) -> ICalendar fails { ParseError } {
+    let strict: bool = opts.mode is .Strict
+    let cal: ICalendar = ICalendar.empty()
+    while true {
+        let unf: UnfoldedLine = scanner_next_line(mut sc, src)
+        let line_num: u64 = 0u64
+        let offset: u64 = 0u64
+        let is_folded: bool = false
+        let s0: u64 = 0u64
+        let e0: u64 = 0u64
+        match unf {
+            .Slice { start, end, line, offset: off } => { s0 = start; e0 = end; line_num = line; offset = off },
+            .Folded { line, offset: off } => { is_folded = true; line_num = line; offset = off },
+            .Eof => {
+                if strict {
+                    fail ParseError.UnterminatedComponent { offset: sc.pos, line: sc.line, component: "VCALENDAR" }
+                }
+                return cal
+            },
+        }
+        let lb: [u8] = if is_folded { sc.fold_buf.view_of() } else { src[s0..e0] }
+        let raw_res: Result<RawLine, ParseError> = try parse_raw_line(lb, line_num, offset, false, strict)
+        let raw: RawLine = match raw_res {
+            .Ok(r) => r,
+            .Err(e) => if strict { fail e } else { continue },
+        }
+        let nb: [u8] = lb[raw.name_start..raw.name_end]
+        let vb: [u8] = lb[raw.val_start..raw.val_end]
+        if eq_ascii_ci_str(nb, "END") {
+            let end_name: [u8] = trim_ascii_bytes(vb)
+            if !eq_ascii_ci_str(end_name, "VCALENDAR") && strict {
+                fail ParseError.MismatchedEnd {
+                    offset,
+                    line: line_num,
+                    expected: "VCALENDAR",
+                    found: bytes_to_str_lossy(end_name),
+                }
+            }
+            return cal
+        }
+        if eq_ascii_ci_str(nb, "BEGIN") {
+            let sub: [u8] = trim_ascii_bytes(vb)
+            if eq_ascii_ci_str(sub, "VEVENT") {
+                cal.components.push(.Event(parse_vevent_body(mut sc, src, 1u64, opts)?))
+            } else if eq_ascii_ci_str(sub, "VTODO") {
+                cal.components.push(.Todo(parse_vtodo_body(mut sc, src, 1u64, opts)?))
+            } else if eq_ascii_ci_str(sub, "VJOURNAL") {
+                cal.components.push(.Journal(parse_vjournal_body(mut sc, src, 1u64, opts)?))
+            } else if eq_ascii_ci_str(sub, "VFREEBUSY") {
+                cal.components.push(.FreeBusy(parse_vfreebusy_body(mut sc, src, 1u64, opts)?))
+            } else if eq_ascii_ci_str(sub, "VTIMEZONE") {
+                cal.components.push(.Timezone(parse_vtimezone_body(mut sc, src, 1u64, opts)?))
+            } else if eq_ascii_ci_str(sub, "VALARM") {
+                cal.components.push(.Alarm(parse_valarm_body(mut sc, src, 1u64, opts)?))
+            } else {
+                let sub_name: str = ascii_upper_bytes(sub)
+                cal.components.push(.Other(parse_raw_component_body(mut sc, src, sub_name, 1u64, opts)?))
+            }
+            continue
+        }
+        if eq_ascii_ci_str(nb, "PRODID") {
+            cal.prodid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "VERSION") {
+            cal.version = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "CALSCALE") {
+            cal.calscale = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "METHOD") {
+            cal.method = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "NAME") {
+            cal.name = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "DESCRIPTION") {
+            cal.description = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "UID") {
+            cal.uid = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "LAST-MODIFIED") {
+            let res: Result<DateTime, ParseError> = try DateTime.parse_bytes(vb, .None)
+            match res { .Ok(dt) => { cal.last_modified = .Some(dt) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "URL") {
+            cal.url = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "REFRESH-INTERVAL") {
+            let res: Result<Duration, ParseError> = try Duration.parse_bytes(vb)
+            match res { .Ok(d) => { cal.refresh_interval = .Some(d) }, .Err(e) => if strict { fail e } }
+        } else if eq_ascii_ci_str(nb, "SOURCE") {
+            cal.source = .Some(bytes_to_str_lossy(trim_ascii_bytes(vb)))
+        } else if eq_ascii_ci_str(nb, "COLOR") {
+            cal.color = .Some(unescape_text_bytes(vb, false))
+        } else if eq_ascii_ci_str(nb, "CATEGORIES") {
+            for c in move split_escaped_bytes(vb, 44u8, true, false) {
+                if !c.is_empty() { cal.categories.push(c) }
+            }
+        } else {
+            cal.properties.push(raw_line_to_property(move raw, lb))
+        }
+    }
+    cal
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5545 Serializer (75-octet UTF-8-safe folding)
+// ---------------------------------------------------------------------------
+
+priv fn write_date_or_dt_prop(mut w: FoldingWriter, name: str, dt: DateOrDateTime) {
+    w.write_str(name)
+    match dt {
+        .Date(d) => {
+            w.write_str(";VALUE=DATE:")
+            w.write_str(d.to_ics())
+        },
+        .DateTime(t) => {
+            if t.tz is .Tzid(tzid) {
+                w.write_str(";TZID=")
+                w.write_param_value(tzid, false)
+            }
+            w.write_ascii_byte(58u8)
+            w.write_str(t.to_ics())
+        },
+    }
+    w.end_line()
+}
+
+priv fn write_datetime_prop(mut w: FoldingWriter, name: str, dt: DateTime) {
+    w.write_str(name)
+    if dt.tz is .Tzid(tzid) {
+        w.write_str(";TZID=")
+        w.write_param_value(tzid, false)
+    }
+    w.write_ascii_byte(58u8)
+    w.write_str(dt.to_ics())
+    w.end_line()
+}
+
+priv fn write_organizer(mut w: FoldingWriter, org: Organizer) {
+    w.write_str("ORGANIZER")
+    if org.cn is .Some(cn) {
+        w.write_str(";CN=")
+        w.write_param_value(cn, false)
+    }
+    if org.dir is .Some(dir) {
+        w.write_str(";DIR=")
+        w.write_param_value(dir, true)
+    }
+    if org.sent_by is .Some(sb) {
+        w.write_str(";SENT-BY=")
+        w.write_param_value(sb, true)
+    }
+    if org.language is .Some(lang) {
+        w.write_str(";LANGUAGE=")
+        w.write_param_value(lang, false)
+    }
+    w.write_params(org.params.view_of())
+    w.write_ascii_byte(58u8)
+    w.write_str(org.address.uri)
+    w.end_line()
+}
+
+priv fn write_attendee(mut w: FoldingWriter, att: Attendee) {
+    w.write_str("ATTENDEE")
+    if att.cutype is .Some(ct) {
+        w.write_str(";CUTYPE=")
+        w.write_str(ct.to_ics())
+    }
+    if !att.member.is_empty() {
+        w.write_str(";MEMBER=")
+        for i in 0u64..att.member.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_param_value(att.member[i], true)
+        }
+    }
+    if att.role is .Some(role) {
+        w.write_str(";ROLE=")
+        w.write_str(role.to_ics())
+    }
+    if att.partstat is .Some(ps) {
+        w.write_str(";PARTSTAT=")
+        w.write_str(ps.to_ics())
+    }
+    if att.rsvp is .Some(rsvp) {
+        w.write_str(if rsvp { ";RSVP=TRUE" } else { ";RSVP=FALSE" })
+    }
+    if !att.delegated_to.is_empty() {
+        w.write_str(";DELEGATED-TO=")
+        for i in 0u64..att.delegated_to.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_param_value(att.delegated_to[i], true)
+        }
+    }
+    if !att.delegated_from.is_empty() {
+        w.write_str(";DELEGATED-FROM=")
+        for i in 0u64..att.delegated_from.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_param_value(att.delegated_from[i], true)
+        }
+    }
+    if att.sent_by is .Some(sb) {
+        w.write_str(";SENT-BY=")
+        w.write_param_value(sb, true)
+    }
+    if att.cn is .Some(cn) {
+        w.write_str(";CN=")
+        w.write_param_value(cn, false)
+    }
+    if att.dir is .Some(dir) {
+        w.write_str(";DIR=")
+        w.write_param_value(dir, true)
+    }
+    if att.language is .Some(lang) {
+        w.write_str(";LANGUAGE=")
+        w.write_param_value(lang, false)
+    }
+    w.write_params(att.params.view_of())
+    w.write_ascii_byte(58u8)
+    w.write_str(att.address.uri)
+    w.end_line()
+}
+
+priv fn write_attachment(mut w: FoldingWriter, prop_name: str, attach: Attachment) {
+    w.write_str(prop_name)
+    match attach {
+        .Uri { uri, fmttype, filename, params } => {
+            if fmttype is .Some(ft) {
+                w.write_str(";FMTTYPE=")
+                w.write_param_value(ft, false)
+            }
+            if filename is .Some(fn_str) {
+                w.write_str(";FILENAME=")
+                w.write_param_value(fn_str, false)
+            }
+            w.write_params(params.view_of())
+            w.write_ascii_byte(58u8)
+            w.write_str(uri)
+        },
+        .Binary { data, fmttype, filename, params } => {
+            if fmttype is .Some(ft) {
+                w.write_str(";FMTTYPE=")
+                w.write_param_value(ft, false)
+            }
+            if filename is .Some(fn_str) {
+                w.write_str(";FILENAME=")
+                w.write_param_value(fn_str, false)
+            }
+            w.write_str(";ENCODING=BASE64;VALUE=BINARY")
+            w.write_params(params.view_of())
+            w.write_ascii_byte(58u8)
+            w.write_str(data.to_base64())
+        },
+    }
+    w.end_line()
+}
+
+priv fn write_categories_prop(mut w: FoldingWriter, name: str, items: [str]) {
+    if items.len() == 0u64 { return }
+    w.write_str(name)
+    w.write_ascii_byte(58u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { w.write_ascii_byte(44u8) }
+        w.write_escaped_text(items[i], TextEscape.all())
+    }
+    w.end_line()
+}
+
+priv fn write_related_to(mut w: FoldingWriter, rel: RelatedTo) {
+    w.write_str("RELATED-TO")
+    if rel.reltype is .Some(rt) {
+        w.write_str(";RELTYPE=")
+        w.write_param_value(rt, false)
+    }
+    w.write_params(rel.params.view_of())
+    w.write_ascii_byte(58u8)
+    w.write_escaped_text(rel.uid, TextEscape.all())
+    w.end_line()
+}
+
+priv fn write_rdate_values(mut w: FoldingWriter, items: [RDateValue]) {
+    for item in items {
+        match item {
+            .Date(d) => {
+                w.write_str("RDATE;VALUE=DATE:")
+                w.write_str(d.to_ics())
+                w.end_line()
+            },
+            .DateTime(dt) => write_datetime_prop(mut w, "RDATE", dt),
+            .Period(p) => {
+                w.write_str("RDATE;VALUE=PERIOD:")
+                w.write_str(p.to_ics())
+                w.end_line()
+            },
+        }
+    }
+}
+
+priv fn write_valarm(mut w: FoldingWriter, alarm: VAlarm) {
+    w.write_str("BEGIN:VALARM")
+    w.end_line()
+    w.write_raw_property(.None, "ACTION", [], alarm.action.to_ics())
+    match alarm.trigger {
+        .Relative { duration, related } => {
+            w.write_str("TRIGGER")
+            if related is .End {
+                w.write_str(";RELATED=END")
+            }
+            w.write_ascii_byte(58u8)
+            w.write_str(duration.to_ics())
+            w.end_line()
+        },
+        .Absolute(dt) => {
+            w.write_str("TRIGGER;VALUE=DATE-TIME:")
+            w.write_str(dt.to_ics())
+            w.end_line()
+        },
+    }
+    if alarm.duration is .Some(d) {
+        w.write_raw_property(.None, "DURATION", [], d.to_ics())
+    }
+    if alarm.repeat is .Some(r) {
+        w.write_str("REPEAT:")
+        w.write_u64(r.to_u64())
+        w.end_line()
+    }
+    if alarm.description is .Some(desc) {
+        w.write_text_property(.None, "DESCRIPTION", [], desc)
+    }
+    if alarm.summary is .Some(sum) {
+        w.write_text_property(.None, "SUMMARY", [], sum)
+    }
+    for att in alarm.attendees {
+        write_attendee(mut w, att)
+    }
+    if alarm.attach is .Some(a) {
+        write_attachment(mut w, "ATTACH", a)
+    }
+    if alarm.uid is .Some(u) {
+        w.write_text_property(.None, "UID", [], u)
+    }
+    if alarm.acknowledged is .Some(ack) {
+        write_datetime_prop(mut w, "ACKNOWLEDGED", ack)
+    }
+    for prop in alarm.properties {
+        w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value)
+    }
+    w.write_str("END:VALARM")
+    w.end_line()
+}
+
+priv fn write_tz_observance(mut w: FoldingWriter, tag: str, obs: TimezoneObservance) {
+    w.write_str("BEGIN:")
+    w.write_str(tag)
+    w.end_line()
+    write_datetime_prop(mut w, "DTSTART", obs.dtstart)
+    w.write_raw_property(.None, "TZOFFSETFROM", [], obs.tzoffsetfrom.to_ics())
+    w.write_raw_property(.None, "TZOFFSETTO", [], obs.tzoffsetto.to_ics())
+    for name in obs.tznames {
+        w.write_text_property(.None, "TZNAME", [], name)
+    }
+    for rule in obs.rrule {
+        w.write_raw_property(.None, "RRULE", [], rule.to_ics())
+    }
+    for rd in obs.rdate {
+        write_date_or_dt_prop(mut w, "RDATE", rd)
+    }
+    for c in obs.comments {
+        w.write_text_property(.None, "COMMENT", [], c)
+    }
+    for prop in obs.properties {
+        w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value)
+    }
+    w.write_str("END:")
+    w.write_str(tag)
+    w.end_line()
+}
+
+priv fn write_vtimezone(mut w: FoldingWriter, tz: VTimezone) {
+    w.write_str("BEGIN:VTIMEZONE")
+    w.end_line()
+    w.write_text_property(.None, "TZID", [], tz.tzid)
+    if tz.last_modified is .Some(lm) {
+        write_datetime_prop(mut w, "LAST-MODIFIED", lm)
+    }
+    if tz.tzurl is .Some(url) {
+        w.write_raw_property(.None, "TZURL", [], url)
+    }
+    for prop in tz.properties {
+        w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value)
+    }
+    for st in tz.standard {
+        write_tz_observance(mut w, "STANDARD", st)
+    }
+    for dl in tz.daylight {
+        write_tz_observance(mut w, "DAYLIGHT", dl)
+    }
+    w.write_str("END:VTIMEZONE")
+    w.end_line()
+}
+
+priv fn write_vevent(mut w: FoldingWriter, ev: VEvent) {
+    w.write_str("BEGIN:VEVENT")
+    w.end_line()
+    if ev.uid is .Some(u) { w.write_text_property(.None, "UID", [], u) }
+    if ev.dtstamp is .Some(dt) { write_datetime_prop(mut w, "DTSTAMP", dt) }
+    if ev.dtstart is .Some(dt) { write_date_or_dt_prop(mut w, "DTSTART", dt) }
+    if ev.dtend is .Some(dt) { write_date_or_dt_prop(mut w, "DTEND", dt) }
+    if ev.duration is .Some(d) { w.write_raw_property(.None, "DURATION", [], d.to_ics()) }
+    if ev.summary is .Some(s) { w.write_text_property(.None, "SUMMARY", [], s) }
+    if ev.description is .Some(d) { w.write_text_property(.None, "DESCRIPTION", [], d) }
+    if ev.location is .Some(l) { w.write_text_property(.None, "LOCATION", [], l) }
+    if ev.geo is .Some(g) { w.write_raw_property(.None, "GEO", [], g.to_ical()) }
+    if ev.url is .Some(u) { w.write_raw_property(.None, "URL", [], u) }
+    if ev.status is .Some(st) { w.write_raw_property(.None, "STATUS", [], st.to_ics()) }
+    if ev.transp is .Some(tr) { w.write_raw_property(.None, "TRANSP", [], tr.to_ics()) }
+    if ev.class is .Some(cl) { w.write_raw_property(.None, "CLASS", [], cl.to_ics()) }
+    if ev.priority is .Some(p) {
+        w.write_str("PRIORITY:")
+        w.write_u64(p.to_u64())
+        w.end_line()
+    }
+    if ev.sequence is .Some(seq) {
+        w.write_str("SEQUENCE:")
+        w.write_u64(seq.to_u64())
+        w.end_line()
+    }
+    if ev.created is .Some(dt) { write_datetime_prop(mut w, "CREATED", dt) }
+    if ev.last_modified is .Some(dt) { write_datetime_prop(mut w, "LAST-MODIFIED", dt) }
+    if ev.recurrence_id is .Some(dt) { write_date_or_dt_prop(mut w, "RECURRENCE-ID", dt) }
+    for rule in ev.rrule { w.write_raw_property(.None, "RRULE", [], rule.to_ics()) }
+    write_rdate_values(mut w, ev.rdate.view_of())
+    for ex in ev.exdate { write_date_or_dt_prop(mut w, "EXDATE", ex) }
+    if ev.organizer is .Some(org) { write_organizer(mut w, org) }
+    for att in ev.attendees { write_attendee(mut w, att) }
+    write_categories_prop(mut w, "CATEGORIES", ev.categories.view_of())
+    for c in ev.comments { w.write_text_property(.None, "COMMENT", [], c) }
+    for c in ev.contacts { w.write_text_property(.None, "CONTACT", [], c) }
+    write_categories_prop(mut w, "RESOURCES", ev.resources.view_of())
+    for rel in ev.related_to { write_related_to(mut w, rel) }
+    for att in ev.attachments { write_attachment(mut w, "ATTACH", att) }
+    for img in ev.images { write_attachment(mut w, "IMAGE", img) }
+    for conf in ev.conferences { w.write_raw_property(.None, conf.name, conf.params.view_of(), conf.value) }
+    if ev.color is .Some(col) { w.write_text_property(.None, "COLOR", [], col) }
+    for prop in ev.properties { w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value) }
+    for alarm in ev.alarms { write_valarm(mut w, alarm) }
+    w.write_str("END:VEVENT")
+    w.end_line()
+}
+
+priv fn write_vtodo(mut w: FoldingWriter, td: VTodo) {
+    w.write_str("BEGIN:VTODO")
+    w.end_line()
+    if td.uid is .Some(u) { w.write_text_property(.None, "UID", [], u) }
+    if td.dtstamp is .Some(dt) { write_datetime_prop(mut w, "DTSTAMP", dt) }
+    if td.dtstart is .Some(dt) { write_date_or_dt_prop(mut w, "DTSTART", dt) }
+    if td.due is .Some(dt) { write_date_or_dt_prop(mut w, "DUE", dt) }
+    if td.completed is .Some(dt) { write_datetime_prop(mut w, "COMPLETED", dt) }
+    if td.duration is .Some(d) { w.write_raw_property(.None, "DURATION", [], d.to_ics()) }
+    if td.summary is .Some(s) { w.write_text_property(.None, "SUMMARY", [], s) }
+    if td.description is .Some(d) { w.write_text_property(.None, "DESCRIPTION", [], d) }
+    if td.location is .Some(l) { w.write_text_property(.None, "LOCATION", [], l) }
+    if td.geo is .Some(g) { w.write_raw_property(.None, "GEO", [], g.to_ical()) }
+    if td.url is .Some(u) { w.write_raw_property(.None, "URL", [], u) }
+    if td.status is .Some(st) { w.write_raw_property(.None, "STATUS", [], st.to_ics()) }
+    if td.class is .Some(cl) { w.write_raw_property(.None, "CLASS", [], cl.to_ics()) }
+    if td.priority is .Some(p) {
+        w.write_str("PRIORITY:")
+        w.write_u64(p.to_u64())
+        w.end_line()
+    }
+    if td.percent_complete is .Some(pc) {
+        w.write_str("PERCENT-COMPLETE:")
+        w.write_u64(pc.to_u64())
+        w.end_line()
+    }
+    if td.sequence is .Some(seq) {
+        w.write_str("SEQUENCE:")
+        w.write_u64(seq.to_u64())
+        w.end_line()
+    }
+    if td.created is .Some(dt) { write_datetime_prop(mut w, "CREATED", dt) }
+    if td.last_modified is .Some(dt) { write_datetime_prop(mut w, "LAST-MODIFIED", dt) }
+    if td.recurrence_id is .Some(dt) { write_date_or_dt_prop(mut w, "RECURRENCE-ID", dt) }
+    for rule in td.rrule { w.write_raw_property(.None, "RRULE", [], rule.to_ics()) }
+    write_rdate_values(mut w, td.rdate.view_of())
+    for ex in td.exdate { write_date_or_dt_prop(mut w, "EXDATE", ex) }
+    if td.organizer is .Some(org) { write_organizer(mut w, org) }
+    for att in td.attendees { write_attendee(mut w, att) }
+    write_categories_prop(mut w, "CATEGORIES", td.categories.view_of())
+    for c in td.comments { w.write_text_property(.None, "COMMENT", [], c) }
+    for c in td.contacts { w.write_text_property(.None, "CONTACT", [], c) }
+    write_categories_prop(mut w, "RESOURCES", td.resources.view_of())
+    for rel in td.related_to { write_related_to(mut w, rel) }
+    for att in td.attachments { write_attachment(mut w, "ATTACH", att) }
+    if td.color is .Some(col) { w.write_text_property(.None, "COLOR", [], col) }
+    for prop in td.properties { w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value) }
+    for alarm in td.alarms { write_valarm(mut w, alarm) }
+    w.write_str("END:VTODO")
+    w.end_line()
+}
+
+priv fn write_vjournal(mut w: FoldingWriter, j: VJournal) {
+    w.write_str("BEGIN:VJOURNAL")
+    w.end_line()
+    if j.uid is .Some(u) { w.write_text_property(.None, "UID", [], u) }
+    if j.dtstamp is .Some(dt) { write_datetime_prop(mut w, "DTSTAMP", dt) }
+    if j.dtstart is .Some(dt) { write_date_or_dt_prop(mut w, "DTSTART", dt) }
+    if j.summary is .Some(s) { w.write_text_property(.None, "SUMMARY", [], s) }
+    for desc in j.descriptions { w.write_text_property(.None, "DESCRIPTION", [], desc) }
+    if j.url is .Some(u) { w.write_raw_property(.None, "URL", [], u) }
+    if j.status is .Some(st) { w.write_raw_property(.None, "STATUS", [], st.to_ics()) }
+    if j.class is .Some(cl) { w.write_raw_property(.None, "CLASS", [], cl.to_ics()) }
+    if j.sequence is .Some(seq) {
+        w.write_str("SEQUENCE:")
+        w.write_u64(seq.to_u64())
+        w.end_line()
+    }
+    if j.created is .Some(dt) { write_datetime_prop(mut w, "CREATED", dt) }
+    if j.last_modified is .Some(dt) { write_datetime_prop(mut w, "LAST-MODIFIED", dt) }
+    if j.recurrence_id is .Some(dt) { write_date_or_dt_prop(mut w, "RECURRENCE-ID", dt) }
+    for rule in j.rrule { w.write_raw_property(.None, "RRULE", [], rule.to_ics()) }
+    write_rdate_values(mut w, j.rdate.view_of())
+    for ex in j.exdate { write_date_or_dt_prop(mut w, "EXDATE", ex) }
+    if j.organizer is .Some(org) { write_organizer(mut w, org) }
+    for att in j.attendees { write_attendee(mut w, att) }
+    write_categories_prop(mut w, "CATEGORIES", j.categories.view_of())
+    for c in j.comments { w.write_text_property(.None, "COMMENT", [], c) }
+    for c in j.contacts { w.write_text_property(.None, "CONTACT", [], c) }
+    for rel in j.related_to { write_related_to(mut w, rel) }
+    for att in j.attachments { write_attachment(mut w, "ATTACH", att) }
+    if j.color is .Some(col) { w.write_text_property(.None, "COLOR", [], col) }
+    for prop in j.properties { w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value) }
+    w.write_str("END:VJOURNAL")
+    w.end_line()
+}
+
+priv fn write_vfreebusy(mut w: FoldingWriter, fb: VFreeBusy) {
+    w.write_str("BEGIN:VFREEBUSY")
+    w.end_line()
+    if fb.uid is .Some(u) { w.write_text_property(.None, "UID", [], u) }
+    if fb.dtstamp is .Some(dt) { write_datetime_prop(mut w, "DTSTAMP", dt) }
+    if fb.dtstart is .Some(dt) { write_datetime_prop(mut w, "DTSTART", dt) }
+    if fb.dtend is .Some(dt) { write_datetime_prop(mut w, "DTEND", dt) }
+    if fb.organizer is .Some(org) { write_organizer(mut w, org) }
+    for att in fb.attendees { write_attendee(mut w, att) }
+    if fb.contact is .Some(c) { w.write_text_property(.None, "CONTACT", [], c) }
+    if fb.url is .Some(u) { w.write_raw_property(.None, "URL", [], u) }
+    for entry in fb.freebusy {
+        w.write_str("FREEBUSY;FBTYPE=")
+        w.write_str(entry.fbtype.to_ics())
+        w.write_params(entry.params.view_of())
+        w.write_ascii_byte(58u8)
+        for i in 0u64..entry.periods.len() {
+            if i > 0u64 { w.write_ascii_byte(44u8) }
+            w.write_str(entry.periods[i].to_ics())
+        }
+        w.end_line()
+    }
+    for c in fb.comments { w.write_text_property(.None, "COMMENT", [], c) }
+    for prop in fb.properties { w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value) }
+    w.write_str("END:VFREEBUSY")
+    w.end_line()
+}
+
+priv fn write_raw_component(mut w: FoldingWriter, rc: RawComponent) {
+    w.write_str("BEGIN:")
+    w.write_str(rc.name)
+    w.end_line()
+    for prop in rc.properties {
+        w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value)
+    }
+    for sub in rc.subcomponents {
+        write_raw_component(mut w, sub)
+    }
+    w.write_str("END:")
+    w.write_str(rc.name)
+    w.end_line()
+}
+
+/// Write `cal` in RFC 5545 format with 75-octet UTF-8-safe folding into `w`.
+pub fn ICalendar.write_ics(cal: ICalendar, mut w: FoldingWriter) {
+    w.write_str("BEGIN:VCALENDAR")
+    w.end_line()
+    if cal.version is .Some(v) { w.write_raw_property(.None, "VERSION", [], v) }
+    if cal.prodid is .Some(p) { w.write_text_property(.None, "PRODID", [], p) }
+    if cal.calscale is .Some(cs) { w.write_raw_property(.None, "CALSCALE", [], cs) }
+    if cal.method is .Some(m) { w.write_raw_property(.None, "METHOD", [], m) }
+    if cal.name is .Some(n) { w.write_text_property(.None, "NAME", [], n) }
+    if cal.description is .Some(d) { w.write_text_property(.None, "DESCRIPTION", [], d) }
+    if cal.uid is .Some(u) { w.write_text_property(.None, "UID", [], u) }
+    if cal.last_modified is .Some(dt) { write_datetime_prop(mut w, "LAST-MODIFIED", dt) }
+    if cal.url is .Some(u) { w.write_raw_property(.None, "URL", [], u) }
+    if cal.refresh_interval is .Some(ri) {
+        w.write_str("REFRESH-INTERVAL;VALUE=DURATION:")
+        w.write_str(ri.to_ics())
+        w.end_line()
+    }
+    if cal.source is .Some(s) { w.write_raw_property(.None, "SOURCE", [], s) }
+    if cal.color is .Some(col) { w.write_text_property(.None, "COLOR", [], col) }
+    write_categories_prop(mut w, "CATEGORIES", cal.categories.view_of())
+    for prop in cal.properties {
+        w.write_raw_property(.None, prop.name, prop.params.view_of(), prop.value)
+    }
+    for comp in cal.components {
+        match comp {
+            .Event(ev) => write_vevent(mut w, ev),
+            .Todo(td) => write_vtodo(mut w, td),
+            .Journal(j) => write_vjournal(mut w, j),
+            .FreeBusy(fb) => write_vfreebusy(mut w, fb),
+            .Timezone(tz) => write_vtimezone(mut w, tz),
+            .Alarm(a) => write_valarm(mut w, a),
+            .Other(rc) => write_raw_component(mut w, rc),
+        }
+    }
+    w.write_str("END:VCALENDAR")
+    w.end_line()
+}
+
+/// Serialize `cal` to an RFC 5545 iCalendar string with CRLF line endings and 75-octet UTF-8 folding.
+pub fn ICalendar.to_ics(cal: ICalendar) -> str {
+    let w: FoldingWriter = FoldingWriter.with_capacity(1024u64)
+    cal.write_ics(mut w)
+    w.finish()
+}

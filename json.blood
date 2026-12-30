@@ -1,0 +1,945 @@
+/// Structured JSON bridges (`icalendar_to_json`, `vcard_to_json`, `calcard_to_json`) and
+/// RFC 7265 jCal / RFC 7095 jCard encoders (`icalendar_to_jcal`, `vcard_to_jcard`) built on
+/// `std.json.Writer` with single-buffer streaming emission.
+namespace calcard
+
+// ---------------------------------------------------------------------------
+// Shared JSON writer helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_json_str_array(mut w: std.json.Writer, items: [str]) {
+    w.begin_array()
+    for s in items { w.str(s) }
+    w.end_array()
+}
+
+priv fn write_json_params(mut w: std.json.Writer, params: [Parameter]) {
+    w.begin_object()
+    for p in params {
+        w.key(ascii_lower_str(p.name))
+        if p.values.len() == 1u64 {
+            w.str(p.values[0u64])
+        } else {
+            write_json_str_array(mut w, p.values.view_of())
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_json_property(mut w: std.json.Writer, prop: Property) {
+    w.begin_object()
+    if prop.group is .Some(g) { w.field_str("group", g) }
+    w.field_str("name", prop.name)
+    if !prop.params.is_empty() {
+        w.key("params")
+        write_json_params(mut w, prop.params.view_of())
+    }
+    w.field_str("value", prop.value)
+    w.end_object()
+}
+
+priv fn write_json_datetime(mut w: std.json.Writer, dt: DateTime) {
+    w.begin_object()
+    w.field_str("iso", dt.to_iso())
+    match dt.tz {
+        .Utc => w.field_str("timeZone", "UTC"),
+        .Tzid(tz) => w.field_str("timeZone", tz),
+        .Offset(off) => w.field_str("offset", off.to_iso()),
+        .Floating => w.field_bool("floating", true),
+    }
+    w.end_object()
+}
+
+priv fn write_json_date_or_dt(mut w: std.json.Writer, d: DateOrDateTime) {
+    match d {
+        .Date(date) => {
+            w.begin_object()
+            w.field_str("type", "date")
+            w.field_str("iso", date.to_iso())
+            w.end_object()
+        },
+        .DateTime(dt) => write_json_datetime(mut w, dt),
+    }
+}
+
+priv fn write_json_recur(mut w: std.json.Writer, r: Recur) {
+    w.begin_object()
+    w.field_str("frequency", ascii_lower_str(r.freq.to_ics()))
+    if r.interval is .Some(iv) { w.field_u64("interval", iv.to_u64()) }
+    if r.count is .Some(c) { w.field_u64("count", c) }
+    if r.until is .Some(u) { w.field_str("until", u.to_iso()) }
+    if r.wkst is .Some(wk) { w.field_str("firstDayOfWeek", ascii_lower_str(wk.to_ics())) }
+    if !r.byday.is_empty() {
+        w.key("byDay")
+        w.begin_array()
+        for wd in r.byday {
+            w.begin_object()
+            w.field_str("day", ascii_lower_str(wd.weekday.to_ics()))
+            if wd.ordinal is .Some(n) { w.field_i64("nthOfPeriod", n.to_i64()) }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !r.bymonth.is_empty() {
+        w.key("byMonth")
+        w.begin_array()
+        for m in r.bymonth { w.u64(m.to_u64()) }
+        w.end_array()
+    }
+    if !r.bymonthday.is_empty() {
+        w.key("byMonthDay")
+        w.begin_array()
+        for d in r.bymonthday { w.i64(d.to_i64()) }
+        w.end_array()
+    }
+    if !r.byyearday.is_empty() {
+        w.key("byYearDay")
+        w.begin_array()
+        for d in r.byyearday { w.i64(d.to_i64()) }
+        w.end_array()
+    }
+    if !r.byweekno.is_empty() {
+        w.key("byWeekNo")
+        w.begin_array()
+        for wk in r.byweekno { w.i64(wk.to_i64()) }
+        w.end_array()
+    }
+    if !r.byhour.is_empty() {
+        w.key("byHour")
+        w.begin_array()
+        for h in r.byhour { w.u64(h.to_u64()) }
+        w.end_array()
+    }
+    if !r.byminute.is_empty() {
+        w.key("byMinute")
+        w.begin_array()
+        for m in r.byminute { w.u64(m.to_u64()) }
+        w.end_array()
+    }
+    if !r.bysecond.is_empty() {
+        w.key("bySecond")
+        w.begin_array()
+        for s in r.bysecond { w.u64(s.to_u64()) }
+        w.end_array()
+    }
+    if !r.bysetpos.is_empty() {
+        w.key("bySetPosition")
+        w.begin_array()
+        for p in r.bysetpos { w.i64(p.to_i64()) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_json_attendee(mut w: std.json.Writer, att: Attendee) {
+    w.begin_object()
+    w.field_str("address", att.address.uri)
+    if att.cn is .Some(cn) { w.field_str("name", cn) }
+    if att.cutype is .Some(ct) { w.field_str("kind", ascii_lower_str(ct.to_ics())) }
+    if att.role is .Some(r) { w.field_str("role", ascii_lower_str(r.to_ics())) }
+    if att.partstat is .Some(ps) { w.field_str("participationStatus", ascii_lower_str(ps.to_ics())) }
+    if att.rsvp is .Some(b) { w.field_bool("expectReply", b) }
+    if !att.member.is_empty() {
+        w.key("memberOf")
+        write_json_str_array(mut w, att.member.view_of())
+    }
+    if !att.delegated_to.is_empty() {
+        w.key("delegatedTo")
+        write_json_str_array(mut w, att.delegated_to.view_of())
+    }
+    if !att.delegated_from.is_empty() {
+        w.key("delegatedFrom")
+        write_json_str_array(mut w, att.delegated_from.view_of())
+    }
+    if att.sent_by is .Some(sb) { w.field_str("sentBy", sb) }
+    w.end_object()
+}
+
+priv fn write_json_organizer(mut w: std.json.Writer, org: Organizer) {
+    w.begin_object()
+    w.field_str("address", org.address.uri)
+    if org.cn is .Some(cn) { w.field_str("name", cn) }
+    if org.sent_by is .Some(sb) { w.field_str("sentBy", sb) }
+    w.end_object()
+}
+
+priv fn write_json_attachment(mut w: std.json.Writer, a: Attachment) {
+    w.begin_object()
+    match a {
+        .Uri { uri, fmttype, filename, .. } => {
+            w.field_str("kind", "uri")
+            w.field_str("href", uri)
+            if fmttype is .Some(ft) { w.field_str("contentType", ft) }
+            if filename is .Some(fn_str) { w.field_str("title", fn_str) }
+        },
+        .Binary { data, fmttype, filename, .. } => {
+            w.field_str("kind", "binary")
+            w.field_str("base64", data.to_base64())
+            if fmttype is .Some(ft) { w.field_str("contentType", ft) }
+            if filename is .Some(fn_str) { w.field_str("title", fn_str) }
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_json_alarm(mut w: std.json.Writer, alarm: VAlarm) {
+    w.begin_object()
+    w.field_str("@type", "Alert")
+    w.field_str("action", ascii_lower_str(alarm.action.to_ics()))
+    w.key("trigger")
+    w.begin_object()
+    match alarm.trigger {
+        .Relative { duration, related } => {
+            w.field_str("@type", "OffsetTrigger")
+            w.field_str("offset", duration.to_ics())
+            w.field_str("relativeTo", if related is .End { "end" } else { "start" })
+        },
+        .Absolute(dt) => {
+            w.field_str("@type", "AbsoluteTrigger")
+            w.field_str("when", dt.to_iso())
+        },
+    }
+    w.end_object()
+    if alarm.description is .Some(d) { w.field_str("description", d) }
+    if alarm.summary is .Some(s) { w.field_str("summary", s) }
+    if alarm.duration is .Some(d) { w.field_str("duration", d.to_ics()) }
+    if alarm.repeat is .Some(r) { w.field_u64("repeat", r.to_u64()) }
+    if alarm.uid is .Some(u) { w.field_str("uid", u) }
+    w.end_object()
+}
+
+priv fn write_json_vevent(mut w: std.json.Writer, ev: VEvent) {
+    w.begin_object()
+    w.field_str("@type", "Event")
+    if ev.uid is .Some(u) { w.field_str("uid", u) }
+    if ev.summary is .Some(s) { w.field_str("title", s) }
+    if ev.description is .Some(d) { w.field_str("description", d) }
+    if ev.location is .Some(l) { w.field_str("location", l) }
+    if ev.dtstart is .Some(dt) {
+        w.key("start")
+        write_json_date_or_dt(mut w, dt)
+    }
+    if ev.dtend is .Some(dt) {
+        w.key("end")
+        write_json_date_or_dt(mut w, dt)
+    }
+    if ev.duration is .Some(d) { w.field_str("duration", d.to_ics()) }
+    if ev.dtstamp is .Some(dt) { w.field_str("dtstamp", dt.to_iso()) }
+    if ev.created is .Some(dt) { w.field_str("created", dt.to_iso()) }
+    if ev.last_modified is .Some(dt) { w.field_str("updated", dt.to_iso()) }
+    if ev.status is .Some(st) { w.field_str("status", ascii_lower_str(st.to_ics())) }
+    if ev.transp is .Some(tr) { w.field_str("freeBusyStatus", if tr is .Transparent { "free" } else { "busy" }) }
+    if ev.class is .Some(cl) { w.field_str("privacy", ascii_lower_str(cl.to_ics())) }
+    if ev.priority is .Some(p) { w.field_u64("priority", p.to_u64()) }
+    if ev.sequence is .Some(s) { w.field_u64("sequence", s.to_u64()) }
+    if ev.geo is .Some(g) {
+        w.key("geo")
+        w.begin_object()
+        w.field_f64("latitude", g.latitude)
+        w.field_f64("longitude", g.longitude)
+        w.end_object()
+    }
+    if ev.url is .Some(u) { w.field_str("url", u) }
+    if ev.color is .Some(c) { w.field_str("color", c) }
+    if ev.organizer is .Some(org) {
+        w.key("organizer")
+        write_json_organizer(mut w, org)
+    }
+    if !ev.attendees.is_empty() {
+        w.key("participants")
+        w.begin_array()
+        for att in ev.attendees { write_json_attendee(mut w, att) }
+        w.end_array()
+    }
+    if !ev.rrule.is_empty() {
+        w.key("recurrenceRules")
+        w.begin_array()
+        for r in ev.rrule { write_json_recur(mut w, r) }
+        w.end_array()
+    }
+    if !ev.exdate.is_empty() {
+        w.key("excludedDates")
+        w.begin_array()
+        for ex in ev.exdate { write_json_date_or_dt(mut w, ex) }
+        w.end_array()
+    }
+    if !ev.categories.is_empty() {
+        w.key("categories")
+        write_json_str_array(mut w, ev.categories.view_of())
+    }
+    if !ev.attachments.is_empty() {
+        w.key("attachments")
+        w.begin_array()
+        for a in ev.attachments { write_json_attachment(mut w, a) }
+        w.end_array()
+    }
+    if !ev.alarms.is_empty() {
+        w.key("alerts")
+        w.begin_array()
+        for al in ev.alarms { write_json_alarm(mut w, al) }
+        w.end_array()
+    }
+    if !ev.properties.is_empty() {
+        w.key("properties")
+        w.begin_array()
+        for p in ev.properties { write_json_property(mut w, p) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_json_vtodo(mut w: std.json.Writer, td: VTodo) {
+    w.begin_object()
+    w.field_str("@type", "Task")
+    if td.uid is .Some(u) { w.field_str("uid", u) }
+    if td.summary is .Some(s) { w.field_str("title", s) }
+    if td.description is .Some(d) { w.field_str("description", d) }
+    if td.dtstart is .Some(dt) {
+        w.key("start")
+        write_json_date_or_dt(mut w, dt)
+    }
+    if td.due is .Some(dt) {
+        w.key("due")
+        write_json_date_or_dt(mut w, dt)
+    }
+    if td.completed is .Some(dt) { w.field_str("completed", dt.to_iso()) }
+    if td.status is .Some(st) { w.field_str("progress", ascii_lower_str(st.to_ics())) }
+    if td.priority is .Some(p) { w.field_u64("priority", p.to_u64()) }
+    if td.percent_complete is .Some(pc) { w.field_u64("percentComplete", pc.to_u64()) }
+    if !td.alarms.is_empty() {
+        w.key("alerts")
+        w.begin_array()
+        for al in td.alarms { write_json_alarm(mut w, al) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_json_vjournal(mut w: std.json.Writer, j: VJournal) {
+    w.begin_object()
+    w.field_str("@type", "Journal")
+    if j.uid is .Some(u) { w.field_str("uid", u) }
+    if j.summary is .Some(s) { w.field_str("title", s) }
+    if !j.descriptions.is_empty() {
+        w.key("descriptions")
+        write_json_str_array(mut w, j.descriptions.view_of())
+    }
+    if j.dtstart is .Some(dt) {
+        w.key("start")
+        write_json_date_or_dt(mut w, dt)
+    }
+    if j.status is .Some(st) { w.field_str("status", ascii_lower_str(st.to_ics())) }
+    w.end_object()
+}
+
+priv fn write_json_vfreebusy(mut w: std.json.Writer, fb: VFreeBusy) {
+    w.begin_object()
+    w.field_str("@type", "FreeBusy")
+    if fb.uid is .Some(u) { w.field_str("uid", u) }
+    if fb.dtstart is .Some(dt) { w.field_str("start", dt.to_iso()) }
+    if fb.dtend is .Some(dt) { w.field_str("end", dt.to_iso()) }
+    if !fb.freebusy.is_empty() {
+        w.key("periods")
+        w.begin_array()
+        for entry in fb.freebusy {
+            w.begin_object()
+            w.field_str("type", ascii_lower_str(entry.fbtype.to_ics()))
+            w.key("values")
+            w.begin_array()
+            for p in entry.periods { w.str(p.to_ics()) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_json_vtimezone(mut w: std.json.Writer, tz: VTimezone) {
+    w.begin_object()
+    w.field_str("@type", "TimeZone")
+    w.field_str("tzId", tz.tzid)
+    if tz.tzurl is .Some(u) { w.field_str("url", u) }
+    if !tz.standard.is_empty() {
+        w.key("standard")
+        w.begin_array()
+        for obs in tz.standard {
+            w.begin_object()
+            w.field_str("start", obs.dtstart.to_iso())
+            w.field_str("offsetFrom", obs.tzoffsetfrom.to_iso())
+            w.field_str("offsetTo", obs.tzoffsetto.to_iso())
+            if !obs.tznames.is_empty() {
+                w.key("names")
+                write_json_str_array(mut w, obs.tznames.view_of())
+            }
+            if !obs.rrule.is_empty() {
+                w.key("recurrenceRules")
+                w.begin_array()
+                for r in obs.rrule { write_json_recur(mut w, r) }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !tz.daylight.is_empty() {
+        w.key("daylight")
+        w.begin_array()
+        for obs in tz.daylight {
+            w.begin_object()
+            w.field_str("start", obs.dtstart.to_iso())
+            w.field_str("offsetFrom", obs.tzoffsetfrom.to_iso())
+            w.field_str("offsetTo", obs.tzoffsetto.to_iso())
+            if !obs.tznames.is_empty() {
+                w.key("names")
+                write_json_str_array(mut w, obs.tznames.view_of())
+            }
+            if !obs.rrule.is_empty() {
+                w.key("recurrenceRules")
+                w.begin_array()
+                for r in obs.rrule { write_json_recur(mut w, r) }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Convert an `ICalendar` into a structured JSCalendar-inspired JSON document.
+pub fn icalendar_to_json(cal: ICalendar) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("@type", "Calendar")
+    if cal.version is .Some(v) { w.field_str("version", v) }
+    if cal.prodid is .Some(p) { w.field_str("prodId", p) }
+    if cal.calscale is .Some(cs) { w.field_str("calscale", cs) }
+    if cal.method is .Some(m) { w.field_str("method", m) }
+    if cal.name is .Some(n) { w.field_str("name", n) }
+    if cal.description is .Some(d) { w.field_str("description", d) }
+    if cal.uid is .Some(u) { w.field_str("uid", u) }
+    if cal.color is .Some(c) { w.field_str("color", c) }
+    if cal.refresh_interval is .Some(ri) { w.field_str("refreshInterval", ri.to_ics()) }
+    if !cal.categories.is_empty() {
+        w.key("categories")
+        write_json_str_array(mut w, cal.categories.view_of())
+    }
+    if !cal.properties.is_empty() {
+        w.key("properties")
+        w.begin_array()
+        for p in cal.properties { write_json_property(mut w, p) }
+        w.end_array()
+    }
+    w.key("components")
+    w.begin_array()
+    for comp in cal.components {
+        match comp {
+            .Event(ev) => write_json_vevent(mut w, ev),
+            .Todo(td) => write_json_vtodo(mut w, td),
+            .Journal(j) => write_json_vjournal(mut w, j),
+            .FreeBusy(fb) => write_json_vfreebusy(mut w, fb),
+            .Timezone(tz) => write_json_vtimezone(mut w, tz),
+            .Alarm(a) => write_json_alarm(mut w, a),
+            .Other(rc) => {
+                w.begin_object()
+                w.field_str("@type", rc.name)
+                w.key("properties")
+                w.begin_array()
+                for p in rc.properties { write_json_property(mut w, p) }
+                w.end_array()
+                w.end_object()
+            },
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Structured JSON for VCard (JSContact-inspired)
+// ---------------------------------------------------------------------------
+
+priv fn write_json_vcard_meta(mut w: std.json.Writer, group: Option<str>, meta: PropertyMeta) {
+    if group is .Some(g) { w.field_str("group", g) }
+    if !meta.types.is_empty() {
+        w.key("types")
+        write_json_str_array(mut w, meta.types.view_of())
+    }
+    if meta.pref is .Some(p) { w.field_u64("pref", p.to_u64()) }
+    if meta.mediatype is .Some(mt) { w.field_str("mediaType", mt) }
+    if meta.altid is .Some(aid) { w.field_str("altId", aid) }
+    if !meta.pid.is_empty() {
+        w.key("pid")
+        write_json_str_array(mut w, meta.pid.view_of())
+    }
+    if meta.language is .Some(l) { w.field_str("language", l) }
+    if meta.label is .Some(lbl) { w.field_str("label", lbl) }
+}
+
+priv fn write_json_typed_text_list(mut w: std.json.Writer, key: str, items: [TypedText]) {
+    if items.len() == 0u64 { return }
+    w.key(key)
+    w.begin_array()
+    for it in items {
+        w.begin_object()
+        w.field_str("value", it.value)
+        write_json_vcard_meta(mut w, it.group, it.meta)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_json_vcard_date(mut w: std.json.Writer, key: str, entry: VCardDateEntry) {
+    w.key(key)
+    match entry.value {
+        .DateTime(pdt) => w.str(pdt.to_iso()),
+        .Text(t) => w.str(t),
+    }
+}
+
+priv fn write_json_vcard_media_list(mut w: std.json.Writer, key: str, items: [TypedMedia]) {
+    if items.len() == 0u64 { return }
+    w.key(key)
+    w.begin_array()
+    for it in items {
+        w.begin_object()
+        match it.value {
+            .Uri(u) => {
+                w.field_str("kind", "uri")
+                w.field_str("uri", u)
+            },
+            .Binary { data, media_type } => {
+                w.field_str("kind", "binary")
+                if media_type is .Some(mt) { w.field_str("mediaType", mt) }
+                w.field_str("base64", data.to_base64())
+            },
+        }
+        write_json_vcard_meta(mut w, it.group, it.meta)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Convert a `VCard` into a structured JSContact-inspired JSON document.
+pub fn vcard_to_json(card: VCard) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("@type", "Card")
+    w.field_str("version", card.version.to_vcf())
+    if card.kind is .Some(k) { w.field_str("kind", k.to_vcf()) }
+    if card.uid is .Some(u) { w.field_str("uid", u) }
+    if card.prodid is .Some(p) { w.field_str("prodId", p) }
+    if card.formatted_names.len() > 0u64 {
+        w.field_str("fullName", card.formatted_names[0u64].value)
+    }
+    if card.n is .Some(sn) {
+        w.key("name")
+        w.begin_object()
+        if !sn.family.is_empty() { w.key("family"); write_json_str_array(mut w, sn.family.view_of()) }
+        if !sn.given.is_empty() { w.key("given"); write_json_str_array(mut w, sn.given.view_of()) }
+        if !sn.additional.is_empty() { w.key("additional"); write_json_str_array(mut w, sn.additional.view_of()) }
+        if !sn.prefixes.is_empty() { w.key("prefixes"); write_json_str_array(mut w, sn.prefixes.view_of()) }
+        if !sn.suffixes.is_empty() { w.key("suffixes"); write_json_str_array(mut w, sn.suffixes.view_of()) }
+        w.end_object()
+    }
+    if !card.nicknames.is_empty() {
+        w.key("nicknames")
+        w.begin_array()
+        for nl in card.nicknames {
+            for s in nl.values { w.str(s) }
+        }
+        w.end_array()
+    }
+    write_json_typed_text_list(mut w, "emails", card.emails.view_of())
+    write_json_typed_text_list(mut w, "phones", card.tels.view_of())
+    if !card.adrs.is_empty() {
+        w.key("addresses")
+        w.begin_array()
+        for a in card.adrs {
+            w.begin_object()
+            if !a.po_box.is_empty() { w.key("poBox"); write_json_str_array(mut w, a.po_box.view_of()) }
+            if !a.extended.is_empty() { w.key("extended"); write_json_str_array(mut w, a.extended.view_of()) }
+            if !a.street.is_empty() { w.key("street"); write_json_str_array(mut w, a.street.view_of()) }
+            if !a.locality.is_empty() { w.key("locality"); write_json_str_array(mut w, a.locality.view_of()) }
+            if !a.r#region.is_empty() { w.key("region"); write_json_str_array(mut w, a.r#region.view_of()) }
+            if !a.postal_code.is_empty() { w.key("postalCode"); write_json_str_array(mut w, a.postal_code.view_of()) }
+            if !a.country.is_empty() { w.key("country"); write_json_str_array(mut w, a.country.view_of()) }
+            write_json_vcard_meta(mut w, a.group, a.meta)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !card.orgs.is_empty() {
+        w.key("organizations")
+        w.begin_array()
+        for org in card.orgs {
+            w.begin_object()
+            w.key("units")
+            write_json_str_array(mut w, org.units.view_of())
+            write_json_vcard_meta(mut w, org.group, org.meta)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    write_json_typed_text_list(mut w, "titles", card.titles.view_of())
+    write_json_typed_text_list(mut w, "roles", card.roles.view_of())
+    if card.bday is .Some(bd) { write_json_vcard_date(mut w, "birthday", bd) }
+    if card.anniversary is .Some(an) { write_json_vcard_date(mut w, "anniversary", an) }
+    if card.rev is .Some(rv) { write_json_vcard_date(mut w, "updated", rv) }
+    if card.gender is .Some(g) {
+        w.key("gender")
+        w.begin_object()
+        if g.sex is .Some(s) { w.field_str("sex", s.to_vcf()) }
+        if g.identity is .Some(id) { w.field_str("identity", id) }
+        w.end_object()
+    }
+    write_json_typed_text_list(mut w, "urls", card.urls.view_of())
+    if !card.geos.is_empty() {
+        w.key("geo")
+        w.begin_array()
+        for ge in card.geos {
+            w.begin_object()
+            w.field_f64("latitude", ge.geo.latitude)
+            w.field_f64("longitude", ge.geo.longitude)
+            write_json_vcard_meta(mut w, ge.group, ge.meta)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    write_json_typed_text_list(mut w, "timeZones", card.tzs.view_of())
+    write_json_typed_text_list(mut w, "impps", card.impps.view_of())
+    write_json_typed_text_list(mut w, "languages", card.langs.view_of())
+    write_json_typed_text_list(mut w, "related", card.related.view_of())
+    write_json_typed_text_list(mut w, "notes", card.notes.view_of())
+    if !card.categories.is_empty() {
+        w.key("categories")
+        w.begin_array()
+        for cl in card.categories {
+            for s in cl.values { w.str(s) }
+        }
+        w.end_array()
+    }
+    write_json_vcard_media_list(mut w, "photos", card.photos.view_of())
+    write_json_vcard_media_list(mut w, "keys", card.keys.view_of())
+    if !card.properties.is_empty() {
+        w.key("properties")
+        w.begin_array()
+        for p in card.properties { write_json_property(mut w, p) }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Convert a `CalCard` item (`ICalendar` or `VCard`) into structured JSON.
+pub fn calcard_to_json(item: CalCard) -> str {
+    match item {
+        .ICalendar(cal) => icalendar_to_json(cal),
+        .VCard(card) => vcard_to_json(card),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7265 jCal & RFC 7095 jCard Encoders
+// ---------------------------------------------------------------------------
+
+priv fn write_jprop_str(mut w: std.json.Writer, name: str, typ: str, val: str) {
+    w.begin_array()
+    w.str(name)
+    w.begin_object()
+    w.end_object()
+    w.str(typ)
+    w.str(val)
+    w.end_array()
+}
+
+priv fn write_jprop_dt(mut w: std.json.Writer, name: str, dt: DateOrDateTime) {
+    w.begin_array()
+    w.str(name)
+    w.begin_object()
+    if dt.tzid() is .Some(tz) { w.field_str("tzid", tz) }
+    w.end_object()
+    match dt {
+        .Date(d) => {
+            w.str("date")
+            w.str(d.to_iso())
+        },
+        .DateTime(t) => {
+            w.str("date-time")
+            w.str(t.to_iso())
+        },
+    }
+    w.end_array()
+}
+
+/// Encode an `ICalendar` in RFC 7265 jCal array representation (`["vcalendar", [...], [...]]`).
+pub fn icalendar_to_jcal(cal: ICalendar) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_array()
+    w.str("vcalendar")
+    // Calendar-level properties
+    w.begin_array()
+    if cal.version is .Some(v) { write_jprop_str(mut w, "version", "text", v) }
+    if cal.prodid is .Some(p) { write_jprop_str(mut w, "prodid", "text", p) }
+    if cal.calscale is .Some(cs) { write_jprop_str(mut w, "calscale", "text", cs) }
+    if cal.method is .Some(m) { write_jprop_str(mut w, "method", "text", m) }
+    if cal.name is .Some(n) { write_jprop_str(mut w, "name", "text", n) }
+    for prop in cal.properties {
+        w.begin_array()
+        w.str(ascii_lower_str(prop.name))
+        write_json_params(mut w, prop.params.view_of())
+        w.str("text")
+        w.str(prop.value)
+        w.end_array()
+    }
+    w.end_array()
+
+    // Components
+    w.begin_array()
+    for comp in cal.components {
+        match comp {
+            .Event(ev) => {
+                w.begin_array()
+                w.str("vevent")
+                w.begin_array()
+                if ev.uid is .Some(u) { write_jprop_str(mut w, "uid", "text", u) }
+                if ev.dtstamp is .Some(dt) { write_jprop_str(mut w, "dtstamp", "date-time", dt.to_iso()) }
+                if ev.dtstart is .Some(dt) { write_jprop_dt(mut w, "dtstart", dt) }
+                if ev.dtend is .Some(dt) { write_jprop_dt(mut w, "dtend", dt) }
+                if ev.summary is .Some(s) { write_jprop_str(mut w, "summary", "text", s) }
+                if ev.description is .Some(d) { write_jprop_str(mut w, "description", "text", d) }
+                if ev.location is .Some(l) { write_jprop_str(mut w, "location", "text", l) }
+                if ev.status is .Some(st) { write_jprop_str(mut w, "status", "text", st.to_ics()) }
+                for r in ev.rrule {
+                    w.begin_array()
+                    w.str("rrule")
+                    w.begin_object()
+                    w.end_object()
+                    w.str("recur")
+                    write_json_recur(mut w, r)
+                    w.end_array()
+                }
+                w.end_array()
+                w.begin_array()
+                for al in ev.alarms {
+                    w.begin_array()
+                    w.str("valarm")
+                    w.begin_array()
+                    write_jprop_str(mut w, "action", "text", al.action.to_ics())
+                    if al.description is .Some(d) { write_jprop_str(mut w, "description", "text", d) }
+                    w.end_array()
+                    w.begin_array()
+                    w.end_array()
+                    w.end_array()
+                }
+                w.end_array()
+                w.end_array()
+            },
+            .Todo(td) => {
+                w.begin_array()
+                w.str("vtodo")
+                w.begin_array()
+                if td.uid is .Some(u) { write_jprop_str(mut w, "uid", "text", u) }
+                if td.summary is .Some(s) { write_jprop_str(mut w, "summary", "text", s) }
+                if td.due is .Some(dt) { write_jprop_dt(mut w, "due", dt) }
+                if td.status is .Some(st) { write_jprop_str(mut w, "status", "text", st.to_ics()) }
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+            .Journal(j) => {
+                w.begin_array()
+                w.str("vjournal")
+                w.begin_array()
+                if j.uid is .Some(u) { write_jprop_str(mut w, "uid", "text", u) }
+                if j.summary is .Some(s) { write_jprop_str(mut w, "summary", "text", s) }
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+            .FreeBusy(fb) => {
+                w.begin_array()
+                w.str("vfreebusy")
+                w.begin_array()
+                if fb.uid is .Some(u) { write_jprop_str(mut w, "uid", "text", u) }
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+            .Timezone(tz) => {
+                w.begin_array()
+                w.str("vtimezone")
+                w.begin_array()
+                write_jprop_str(mut w, "tzid", "text", tz.tzid)
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+            .Alarm(al) => {
+                w.begin_array()
+                w.str("valarm")
+                w.begin_array()
+                write_jprop_str(mut w, "action", "text", al.action.to_ics())
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+            .Other(rc) => {
+                w.begin_array()
+                w.str(ascii_lower_str(rc.name))
+                w.begin_array()
+                for p in rc.properties { write_jprop_str(mut w, ascii_lower_str(p.name), "text", p.value) }
+                w.end_array()
+                w.begin_array()
+                w.end_array()
+                w.end_array()
+            },
+        }
+    }
+    w.end_array()
+    w.end_array()
+    w.finish()
+}
+
+priv fn write_jcard_params(mut w: std.json.Writer, group: Option<str>, meta: PropertyMeta) {
+    w.begin_object()
+    if group is .Some(g) { w.field_str("group", g) }
+    if meta.types.len() == 1u64 {
+        w.field_str("type", meta.types[0u64])
+    } else if meta.types.len() > 1u64 {
+        w.key("type")
+        write_json_str_array(mut w, meta.types.view_of())
+    }
+    if meta.pref is .Some(p) { w.field_str("pref", "${p}") }
+    if meta.mediatype is .Some(mt) { w.field_str("mediatype", mt) }
+    if meta.altid is .Some(aid) { w.field_str("altid", aid) }
+    if meta.language is .Some(l) { w.field_str("language", l) }
+    w.end_object()
+}
+
+priv fn write_jcard_subvalue(mut w: std.json.Writer, items: [str]) {
+    if items.len() == 0u64 {
+        w.str("")
+    } else if items.len() == 1u64 {
+        w.str(items[0u64])
+    } else {
+        write_json_str_array(mut w, items)
+    }
+}
+
+/// Encode a `VCard` in RFC 7095 jCard array representation (`["vcard", [...]]`).
+pub fn vcard_to_jcard(card: VCard) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_array()
+    w.str("vcard")
+    w.begin_array()
+
+    write_jprop_str(mut w, "version", "text", card.version.to_vcf())
+    if card.kind is .Some(k) { write_jprop_str(mut w, "kind", "text", k.to_vcf()) }
+    for fn_item in card.formatted_names {
+        w.begin_array()
+        w.str("fn")
+        write_jcard_params(mut w, fn_item.group, fn_item.meta)
+        w.str("text")
+        w.str(fn_item.value)
+        w.end_array()
+    }
+    if card.n is .Some(sn) {
+        w.begin_array()
+        w.str("n")
+        write_jcard_params(mut w, sn.group, sn.meta)
+        w.str("text")
+        w.begin_array()
+        write_jcard_subvalue(mut w, sn.family.view_of())
+        write_jcard_subvalue(mut w, sn.given.view_of())
+        write_jcard_subvalue(mut w, sn.additional.view_of())
+        write_jcard_subvalue(mut w, sn.prefixes.view_of())
+        write_jcard_subvalue(mut w, sn.suffixes.view_of())
+        w.end_array()
+        w.end_array()
+    }
+    for email in card.emails {
+        w.begin_array()
+        w.str("email")
+        write_jcard_params(mut w, email.group, email.meta)
+        w.str("text")
+        w.str(email.value)
+        w.end_array()
+    }
+    for tel in card.tels {
+        w.begin_array()
+        w.str("tel")
+        write_jcard_params(mut w, tel.group, tel.meta)
+        let is_uri: bool = match tel.meta.value_type {
+            .Some(vt) => vt == "uri",
+            .None => false,
+        }
+        w.str(if is_uri { "uri" } else { "text" })
+        w.str(tel.value)
+        w.end_array()
+    }
+    for adr in card.adrs {
+        w.begin_array()
+        w.str("adr")
+        write_jcard_params(mut w, adr.group, adr.meta)
+        w.str("text")
+        w.begin_array()
+        write_jcard_subvalue(mut w, adr.po_box.view_of())
+        write_jcard_subvalue(mut w, adr.extended.view_of())
+        write_jcard_subvalue(mut w, adr.street.view_of())
+        write_jcard_subvalue(mut w, adr.locality.view_of())
+        write_jcard_subvalue(mut w, adr.r#region.view_of())
+        write_jcard_subvalue(mut w, adr.postal_code.view_of())
+        write_jcard_subvalue(mut w, adr.country.view_of())
+        w.end_array()
+        w.end_array()
+    }
+    for org in card.orgs {
+        w.begin_array()
+        w.str("org")
+        write_jcard_params(mut w, org.group, org.meta)
+        w.str("text")
+        if org.units.len() == 1u64 {
+            w.str(org.units[0u64])
+        } else {
+            write_json_str_array(mut w, org.units.view_of())
+        }
+        w.end_array()
+    }
+    if card.bday is .Some(bd) {
+        w.begin_array()
+        w.str("bday")
+        write_jcard_params(mut w, bd.group, bd.meta)
+        match bd.value {
+            .DateTime(pdt) => {
+                w.str("date-and-or-time")
+                w.str(pdt.to_iso())
+            },
+            .Text(t) => {
+                w.str("text")
+                w.str(t)
+            },
+        }
+        w.end_array()
+    }
+    if card.uid is .Some(u) { write_jprop_str(mut w, "uid", "uri", u) }
+    for url in card.urls {
+        w.begin_array()
+        w.str("url")
+        write_jcard_params(mut w, url.group, url.meta)
+        w.str("uri")
+        w.str(url.value)
+        w.end_array()
+    }
+
+    w.end_array()
+    w.end_array()
+    w.finish()
+}

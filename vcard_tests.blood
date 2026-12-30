@@ -1,0 +1,336 @@
+/// Comprehensive RFC 2426 (vCard 3.0) & RFC 6350 (vCard 4.0) tests: upstream fixtures from
+/// `stalwartlabs/calcard`, grouped properties, structured N/ADR with empty fields & escaped
+/// semicolons, Base64/data-URI media, builders, roundtrips, and malformed inputs.
+namespace calcard
+
+test "upstream fixture calcard/vcard_001.vcf: RFC 6350 Simon Perreault" {
+    let vcf: str = "BEGIN:VCARD\r\n"
+    vcf.push("VERSION:4.0\r\n")
+    vcf.push("FN:Simon Perreault\r\n")
+    vcf.push("N:Perreault;Simon;;;ing. jr,M.Sc.\r\n")
+    vcf.push("BDAY:--0203\r\n")
+    vcf.push("ANNIVERSARY:20090808T1430-0500\r\n")
+    vcf.push("GENDER:M\r\n")
+    vcf.push("LANG;PREF=1:fr\r\n")
+    vcf.push("LANG;PREF=2:en\r\n")
+    vcf.push("ORG;TYPE=work:Viagenie\r\n")
+    vcf.push("ADR;TYPE=work:;Suite D2-630;2875 Laurier;Quebec;QC;G1V 2M2;Canada\r\n")
+    vcf.push("TEL;VALUE=uri;TYPE=\"work,voice\";PREF=1:tel:+1-418-656-9254;ext=102\r\n")
+    vcf.push("TEL;VALUE=uri;TYPE=\"work,cell,voice,video,text\":tel:+1-418-262-6501\r\n")
+    vcf.push("EMAIL;TYPE=work:simon.perreault@viagenie.ca\r\n")
+    vcf.push("GEO;TYPE=work:geo:46.772673,-71.282945\r\n")
+    vcf.push("KEY;TYPE=work;VALUE=uri:http://www.viagenie.ca/simon.perreault/simon.asc\r\n")
+    vcf.push("TZ:-0500\r\n")
+    vcf.push("URL;TYPE=home:http://nomis80.org\r\n")
+    vcf.push("END:VCARD\r\n")
+
+    let card: VCard = parse_vcard(vcf)?
+    assert card.version == .V4_0
+    assert card.formatted_name() == .Some("Simon Perreault")
+
+    let .Some(sn) = card.n else { assert false; return }
+    assert sn.family.len() == 1u64 && sn.family[0u64] == "Perreault"
+    assert sn.given.len() == 1u64 && sn.given[0u64] == "Simon"
+    assert sn.additional.len() == 0u64
+    assert sn.prefixes.len() == 0u64
+    assert sn.suffixes.len() == 2u64
+    assert sn.suffixes[0u64] == "ing. jr"
+    assert sn.suffixes[1u64] == "M.Sc."
+
+    // Truncated BDAY --0203 & offset ANNIVERSARY
+    let .Some(bd) = card.bday else { assert false; return }
+    assert bd.value == .DateTime(PartialDateTime { month: .Some(2u8), day: .Some(3u8) })
+
+    let .Some(ann) = card.anniversary else { assert false; return }
+    assert ann.value == .DateTime(PartialDateTime {
+        year: .Some(2009u16),
+        month: .Some(8u8),
+        day: .Some(8u8),
+        hour: .Some(14u8),
+        minute: .Some(30u8),
+        offset: .Some(UtcOffset { negative: true, hours: 5u8, minutes: 0u8, seconds: 0u8 }),
+    })
+
+    assert card.gender == .Some(VCardGender { sex: .Some(.Male), identity: .None })
+    assert card.langs.len() == 2u64
+    assert card.langs[0u64].value == "fr" && card.langs[0u64].meta.pref == .Some(1u8)
+    assert card.langs[1u64].value == "en" && card.langs[1u64].meta.pref == .Some(2u8)
+
+    assert card.adrs.len() == 1u64
+    assert card.adrs[0u64].po_box.len() == 0u64
+    assert card.adrs[0u64].extended[0u64] == "Suite D2-630"
+    assert card.adrs[0u64].street[0u64] == "2875 Laurier"
+    assert card.adrs[0u64].locality[0u64] == "Quebec"
+    assert card.adrs[0u64].r#region[0u64] == "QC"
+    assert card.adrs[0u64].postal_code[0u64] == "G1V 2M2"
+    assert card.adrs[0u64].country[0u64] == "Canada"
+
+    assert card.tels.len() == 2u64
+    assert card.tels[0u64].value == "tel:+1-418-656-9254;ext=102"
+    assert card.tels[0u64].meta.has_type("work") && card.tels[0u64].meta.has_type("voice")
+    assert card.tels[0u64].meta.pref == .Some(1u8)
+    assert card.tels[1u64].meta.types.len() == 5u64
+
+    assert card.geos.len() == 1u64
+    assert card.geos[0u64].geo.latitude > 46.77 && card.geos[0u64].geo.longitude < -71.28
+
+    // Roundtrip parse -> to_vcf -> parse
+    let ser: str = card.to_vcf()
+    assert_valid_folded_lines(ser)
+    let card2: VCard = parse_vcard(ser)?
+    assert card2 == card
+}
+
+test "upstream fixture calcard/vcard_002.vcf: full vCard 4.0 properties, GENDER identity, escaped ORG/GEO" {
+    let vcf: str = "BEGIN:VCARD\n"
+    vcf.push("VERSION:4.0\n")
+    vcf.push("KIND:individual\n")
+    vcf.push("FN:J. Doe\n")
+    vcf.push("N:Stevenson;John;Philip,Paul;Dr.;Jr.,M.D.,A.C.P.\n")
+    vcf.push("NICKNAME;TYPE=work:Boss\n")
+    vcf.push("GENDER:M;Fellow\n")
+    vcf.push("GEO:geo:37.386013\\,-122.082932\n")
+    vcf.push("IMPP;PREF=1:xmpp:alice@example.com\n")
+    vcf.push("ORG:ABC\\, Inc.;North American Division;Marketing\n")
+    vcf.push("RELATED;TYPE=friend:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6\n")
+    vcf.push("REV:19951031T222710Z\n")
+    vcf.push("ROLE:Project Leader\n")
+    vcf.push("TITLE:Research Scientist\n")
+    vcf.push("NOTE:This fax number is operational 0800 to 1715 EST\\, Mon-Fri\n")
+    vcf.push("CALURI;MEDIATYPE=text/calendar:ftp://ftp.example.com/calA.ics\n")
+    vcf.push("END:VCARD\n")
+
+    let card: VCard = parse_vcard(vcf)?
+    assert card.kind == .Some(.Individual)
+    assert card.gender == .Some(VCardGender { sex: .Some(.Male), identity: .Some("Fellow") })
+    assert card.orgs.len() == 1u64
+    assert card.orgs[0u64].units.len() == 3u64
+    assert card.orgs[0u64].units[0u64] == "ABC, Inc."
+    assert card.orgs[0u64].units[1u64] == "North American Division"
+    assert card.orgs[0u64].units[2u64] == "Marketing"
+    assert card.impps.len() == 1u64 && card.impps[0u64].value == "xmpp:alice@example.com"
+    assert card.related.len() == 1u64 && card.related[0u64].meta.has_type("friend")
+    assert card.geos.len() == 1u64
+    assert card.notes[0u64].value == "This fax number is operational 0800 to 1715 EST, Mon-Fri"
+    // Preserved extra CALURI property
+    assert card.properties.len() == 1u64 && card.properties[0u64].name == "CALURI"
+
+    let rt: VCard = parse_vcard(card.to_vcf())?
+    assert rt == card
+}
+
+test "upstream fixture calcard/vcard_003.vcf: vCard 3.0 Base64 PHOTO/KEY, folded ADR, legacy dates, escaped semicolons" {
+    let vcf: str = "BEGIN:VCARD\r\n"
+    vcf.push("VERSION:3.0\r\n")
+    vcf.push("FN:Mr. John Q. Public\\, Esq.\r\n")
+    vcf.push("N:Public;John;Quinlan;Mr.;Esq.\r\n")
+    vcf.push("NICKNAME:Jim,Jimmie\r\n")
+    vcf.push("PHOTO;ENCODING=b;TYPE=JPEG:SGVsbG8sIHRoaXMgaXMgbm90IGEgcmVhbCBp\r\n")
+    vcf.push(" bWFnZSBqdXN0IGEgdGVzdC4=\r\n")
+    vcf.push("BDAY:1987-09-27T08:30:00-06:00\r\n")
+    vcf.push("ADR;TYPE=dom,home,postal,parcel:;;123 Main\r\n")
+    vcf.push("  Street;Any Town;CA;91921-1234\r\n")
+    vcf.push("TEL;TYPE=work,voice,pref,msg:+1-213-555-1234\r\n")
+    vcf.push("EMAIL;TYPE=internet,pref:jane_doe@abc.com\r\n")
+    vcf.push("TZ;VALUE=text:-05:00\\; EST\\; Raleigh/North America\r\n")
+    vcf.push("GEO:37.386013;-122.082932\r\n")
+    vcf.push("CATEGORIES:INTERNET,IETF,INDUSTRY\r\n")
+    vcf.push("PRODID:-//ONLINE DIRECTORY//NONSGML Version 1//EN\r\n")
+    vcf.push("REV:1995-10-31T22:27:10Z\r\n")
+    vcf.push("KEY;ENCODING=b:Tm90IHRoZSBrZXkgeW91IGFyZSBsb29raW5nIGZvcg==\r\n")
+    vcf.push("END:VCARD\r\n")
+
+    let card: VCard = parse_vcard(vcf)?
+    assert card.version == .V3_0
+    assert card.formatted_name() == .Some("Mr. John Q. Public, Esq.")
+    assert card.nicknames.len() == 1u64 && card.nicknames[0u64].values.len() == 2u64
+    assert card.photos.len() == 1u64
+    match card.photos[0u64].value {
+        .Binary { data, media_type } => {
+            assert std.text.from_utf8_slice(data.bytes.view_of())? == "Hello, this is not a real image just a test."
+            assert media_type == .Some("jpeg")
+        },
+        .Uri(_) => assert false,
+    }
+    assert card.keys.len() == 1u64
+    match card.keys[0u64].value {
+        .Binary { data, .. } => {
+            assert std.text.from_utf8_slice(data.bytes.view_of())? == "Not the key you are looking for"
+        },
+        .Uri(_) => assert false,
+    }
+    assert card.adrs.len() == 1u64
+    assert card.adrs[0u64].street[0u64] == "123 Main Street"
+    assert card.adrs[0u64].country.len() == 0u64
+    assert card.tels[0u64].meta.pref == .Some(1u8)
+    assert card.tels[0u64].meta.has_type("work")
+    assert card.tzs[0u64].value == "-05:00; EST; Raleigh/North America"
+    assert card.categories[0u64].values.len() == 3u64
+    assert card.prodid == .Some("-//ONLINE DIRECTORY//NONSGML Version 1//EN")
+
+    let ser: str = card.to_vcf()
+    assert_valid_folded_lines(ser)
+    let card2: VCard = parse_vcard(ser)?
+    assert card2 == card
+}
+
+test "vCard grouped properties (item1.EMAIL, item1.X-ABLabel) + PREF/ALTID/PID/MEDIATYPE + escaped ADR/N" {
+    let vcf: str = "BEGIN:VCARD\r\n"
+    vcf.push("VERSION:4.0\r\n")
+    vcf.push("FN;ALTID=1;LANGUAGE=pt-BR:João da Silva\r\n")
+    vcf.push("N:Silva\\;Neto;João;;Dr.;Ph.D.\\, Jr.\r\n")
+    vcf.push("item1.EMAIL;TYPE=work;PREF=1;PID=1.1,2.3:joao@empresa.com.br\r\n")
+    vcf.push("item1.X-ABLabel:Trabalho Principal\r\n")
+    vcf.push("item2.ADR;TYPE=home;LABEL=\"Av. Paulista, 1000^nSão Paulo - SP\":;;Av. Paulista\\, 1000\\; Cj 42;São Paulo;SP;01310-100;Brasil\r\n")
+    vcf.push("PHOTO;MEDIATYPE=image/png:data:image/png;base64,iVBORw0KGgo=\r\n")
+    vcf.push("END:VCARD\r\n")
+
+    let card: VCard = parse_vcard(vcf)?
+    assert card.formatted_names[0u64].meta.altid == .Some("1")
+    assert card.formatted_names[0u64].meta.language == .Some("pt-BR")
+
+    let .Some(sn) = card.n else { assert false; return }
+    assert sn.family[0u64] == "Silva;Neto"
+    assert sn.suffixes[0u64] == "Ph.D., Jr."
+
+    assert card.emails.len() == 1u64
+    assert card.emails[0u64].group == .Some("item1")
+    assert card.emails[0u64].meta.pref == .Some(1u8)
+    assert card.emails[0u64].meta.pid.len() == 2u64
+    assert card.emails[0u64].meta.pid[0u64] == "1.1"
+    assert card.emails[0u64].meta.pid[1u64] == "2.3"
+
+    assert card.properties.len() == 1u64
+    assert card.properties[0u64].group == .Some("item1")
+    assert card.properties[0u64].name == "X-ABLABEL"
+    assert card.properties[0u64].value == "Trabalho Principal"
+
+    assert card.adrs[0u64].group == .Some("item2")
+    assert card.adrs[0u64].street[0u64] == "Av. Paulista, 1000; Cj 42"
+    assert card.adrs[0u64].meta.label == .Some("Av. Paulista, 1000\nSão Paulo - SP")
+
+    assert card.photos.len() == 1u64
+    assert card.photos[0u64].meta.mediatype == .Some("image/png")
+    match card.photos[0u64].value {
+        .Binary { data, media_type } => {
+            assert data.bytes.len() == 8u64
+            assert media_type == .Some("image/png")
+        },
+        .Uri(_) => assert false,
+    }
+
+    let ser: str = card.to_vcf()
+    assert_valid_folded_lines(ser)
+    let rt: VCard = parse_vcard(ser)?
+    assert rt == card
+}
+
+test "vCard fluent builder constructs rich vCard 4.0 and roundtrips" {
+    let adr: StructuredAddress = StructuredAddress.new()
+        .with_street("Av. Brigadeiro Faria Lima, 3477")
+        .with_locality("São Paulo")
+        .with_region("SP")
+        .with_postal_code("04538-133")
+        .with_country("Brasil")
+        .with_type("work")
+        .with_pref(1u8)
+        .with_group("office")
+
+    let card: VCard = VCard.v4("Ada Lovelace")
+        .with_n(StructuredName.simple("Lovelace", "Ada").with_prefix("Countess"))
+        .with_nickname("Enchantress of Numbers")
+        .with_email(TypedText.new("ada@analytical.engine").with_type("work").with_pref(1u8).with_group("item1"))
+        .with_tel(TypedText.new("tel:+44-20-7946-0958").with_type("work").with_value_type("uri"))
+        .with_adr(move adr)
+        .with_org(["Analytical Engine Lab", "Algorithms"])
+        .with_title("Chief Mathematician")
+        .with_role("Architect")
+        .with_bday(VCardDateEntry.from_partial(PartialDateTime { year: .Some(1815u16), month: .Some(12u8), day: .Some(10u8) }))
+        .with_url(TypedText.new("https://example.org/ada").with_type("home"))
+        .with_geo(Geo.new(51.5074, -0.1278))
+        .with_tz("Europe/London")
+        .with_uid("urn:uuid:ada-1815-12-10")
+        .with_note("First computer programmer; notes & formulas.")
+        .with_categories(["Math", "Computing"])
+        .with_kind(.Individual)
+        .with_gender(VCardGender.new(.Some(.Female), .None))
+        .with_lang(TypedText.new("en").with_pref(1u8))
+        .with_prodid("-//Blood-Libs//calcard 0.1.0//EN")
+
+    let ser: str = card.to_vcf()
+    assert_valid_folded_lines(ser)
+    let parsed: VCard = parse_vcard(ser)?
+    assert parsed == card
+}
+
+test "vCard strict mode rejects unterminated card and mismatched END" {
+    let truncated: str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Incomplete\r\n"
+    let r1: Result<VCard, ParseError> = try parse_vcard_with(truncated, ParseOptions.strict())
+    assert r1 is .Err(.UnterminatedComponent { .. })
+
+    let ok_lenient: VCard = parse_vcard(truncated)?
+    assert ok_lenient.formatted_name() == .Some("Incomplete")
+
+    let wrong_end: str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Oops\r\nEND:VCALENDAR\r\n"
+    let r2: Result<VCard, ParseError> = try parse_vcard_with(wrong_end, ParseOptions.strict())
+    assert r2 is .Err(.MismatchedEnd { .. })
+}
+
+test "vCard edge cases: bare vCard 3.0 params, text BDAY, reduced/truncated dates, identity-only GENDER, data: percent URI" {
+    let vcf: str = "BEGIN:VCARD\r\n"
+    vcf.push("VERSION:3.0\r\n")
+    vcf.push("FN:Legacy Contact\r\n")
+    vcf.push("N:;;;;\r\n")
+    vcf.push("TEL;WORK;VOICE;PREF:+1-555-0199\r\n")
+    vcf.push("BDAY;VALUE=text:circa 1800\r\n")
+    vcf.push("ANNIVERSARY:1996-04\r\n")
+    vcf.push("GENDER:;Non-binary\r\n")
+    vcf.push("PHOTO:data:text/plain,Hello%20World\r\n")
+    vcf.push("RELATED;VALUE=text;TYPE=colleague:Grace\\, Hopper\r\n")
+    vcf.push("END:VCARD\r\n")
+
+    let card: VCard = parse_vcard(vcf)?
+    assert card.version == .V3_0
+    assert card.tels.len() == 1u64
+    assert card.tels[0u64].meta.has_type("work")
+    assert card.tels[0u64].meta.has_type("voice")
+    assert card.tels[0u64].meta.pref == .Some(1u8)
+
+    let .Some(bd) = card.bday else { assert false; return }
+    assert bd.value == .Text("circa 1800")
+
+    let .Some(ann) = card.anniversary else { assert false; return }
+    assert ann.value == .DateTime(PartialDateTime { year: .Some(1996u16), month: .Some(4u8) })
+
+    assert card.gender == .Some(VCardGender { sex: .None, identity: .Some("Non-binary") })
+    assert card.related.len() == 1u64
+    assert card.related[0u64].value == "Grace, Hopper"
+
+    match card.photos[0u64].value {
+        .Binary { data, media_type } => {
+            assert media_type == .Some("text/plain")
+            assert std.text.from_utf8_slice(data.bytes.view_of())? == "Hello World"
+        },
+        .Uri(_) => assert false,
+    }
+
+    // Truncated date formats: --MM, ---DD, YYYY
+    assert PartialDateTime.parse("--02")? == PartialDateTime { month: .Some(2u8) }
+    assert PartialDateTime.parse("---15")? == PartialDateTime { day: .Some(15u8) }
+    assert PartialDateTime.parse("1999")? == PartialDateTime { year: .Some(1999u16) }
+    assert PartialDateTime.parse("T102200Z")? == PartialDateTime {
+        hour: .Some(10u8),
+        minute: .Some(22u8),
+        second: .Some(0u8),
+        is_utc: true,
+    }
+
+    // Roundtrip identity-only GENDER and text BDAY
+    let ser: str = card.to_vcf()
+    assert_valid_folded_lines(ser)
+    let rt: VCard = parse_vcard(ser)?
+    assert rt.gender == card.gender
+    assert rt.bday == card.bday
+    assert rt.anniversary == card.anniversary
+    assert rt.related == card.related
+}
