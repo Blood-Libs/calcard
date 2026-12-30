@@ -1,5 +1,7 @@
 # calcard
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/calcard.svg)](https://bloodpkg.org/pkg/blood-libs/calcard/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/calcard@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
