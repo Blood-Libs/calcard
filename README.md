@@ -132,6 +132,27 @@ for item in items {
 3. **vCard 2.1 legacy encodings:** Bare vCard 2.1/3.0 parameters (e.g. `TEL;WORK;VOICE;PREF:...`) and Base64 (`ENCODING=b`/`BASE64`) are supported; `ENCODING=QUOTED-PRINTABLE` with legacy non-UTF-8 charsets (e.g. ISO-8859-1) is slated for Phase 2.
 4. **Field naming note:** Because `region` is a reserved keyword in Blood, `StructuredAddress` exposes the region field as `r#region` (while its fluent builder is `StructuredAddress.with_region`).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`8267911752120026947`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 33-calcard Benchmark Workload (RFC 5545 iCalendar + RFC 6350 vCard 4.0 Stream Parsing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.165 ms/call | 0.331 ms/call | **Blood 2.01× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2464 KiB | 2216 KiB | +11% |
+| **Native ELF binary** (stripped release) | 390.9 KiB | 596.8 KiB | -34% |
+| **Release build time** (cold) | 3.0s | 10.4s | 3.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.284 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 267.2 KiB / **92.3 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 181.3 KiB / **75.9 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (1.29s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.01× faster natively** (`0.165 ms` vs `0.331 ms`) and Blood runs **100% freestanding in WASM32** (`0.284 ms`, `75.9 KiB` `Oz` gz, `0` host imports), whereas upstream Rust crate fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -34% native ELF, and +11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Credits
 
 Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
